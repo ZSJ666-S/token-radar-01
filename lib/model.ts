@@ -1,10 +1,11 @@
 // Token Launch Radar valuation & farm-planning engine (Node 22 native TypeScript, standard library only).
 //
 // Reads a sealed DefiLlama protocol snapshot, calibrates two-level Hierarchical Empirical Bayes MCap/TVL
-// multiples directly from the snapshot's own live-token cohort (shrinking granular categories toward four
-// economic business-model archetypes and the global live median), scores every qualifying pre-token protocol
-// (all watchlist protocols as the floor, plus clean off-watchlist & early below-floor pre-token protocols),
-// and derives chain- and category-specific farm plans with explicit capital, gas, and holding windows.
+// multiples directly from the snapshot's non-wrapper live-token cohort using 15% symmetric trimmed log-means
+// (shrinking granular categories toward four economic business-model archetypes and the global live prior),
+// scores every qualifying pre-token protocol (all watchlist protocols as the floor, plus clean off-watchlist
+// & early below-floor pre-token protocols), emits explicit multiple provenance & clamp telemetry, and derives
+// deeply differentiated 6-step farm plans across mechanism, chain gas tier, TVL crowding, and tokenless age.
 //
 // Zero protocol names are hardcoded: every valuation and farm step follows strictly from snapshot fields.
 
@@ -30,6 +31,7 @@ export interface Snapshot {
 }
 
 export type SectorKey = 'venue' | 'yield' | 'credit' | 'curator';
+export type GasTier = 'ultra' | 'moderate' | 'l1';
 
 export interface ModelConstants {
   scale_exponent: number;
@@ -55,7 +57,7 @@ export const MODEL: ModelConstants = {
   scale_exponent: 0.82,
   scale_min: 0.32,
   scale_max: 2.2,
-  sector_shrinkage: 5,
+  sector_shrinkage: 7,
   category_shrinkage: 5,
   multiple_floor: 0.045,
   multiple_cap: 0.75,
@@ -71,7 +73,7 @@ export const MODEL: ModelConstants = {
   chain_bonus_max_extra: 5,
 };
 
-export const MODEL_VERSION = 'eb-radar-v2';
+export const MODEL_VERSION = 'eb-radar-v2.1';
 
 /** Maximum early/off-watchlist clean pre-token protocols to add alongside the mandatory watchlist. */
 export const MAX_EXTRA_ROWS = 220;
@@ -79,15 +81,39 @@ export const MAX_EXTRA_ROWS = 220;
 /** Maximum live-token benchmark protocols carried into data.js for peer comparison & live view. */
 export const LIVE_BENCH_ROWS = 48;
 
+/** Wrapper/custodial categories excluded from live MCap/TVL peer calibration and benchmark tables. */
+export const EXCLUDED_LIVE_CATEGORIES: ReadonlySet<string> = new Set([
+  'CEX',
+  'Bridge',
+  'Canonical Bridge',
+  'Cross Chain Bridge',
+]);
+
 export interface FarmStep {
   text: string;
   cost: string;
   time: string;
 }
 
+export interface FarmPlanMeta {
+  principal_range: string;
+  rebalance_amount: string;
+  crowd_label: string;
+  gas_tier: GasTier;
+  setup_gas: string;
+  tx_gas: string;
+  revoke_gas: string;
+  gas_budget: string;
+  hold_days: number;
+  runway_label: string;
+  primary_chain: string;
+  exec_chain: string;
+}
+
 export interface PeerCalibration {
   global_base_multiple: number;
   sector_multiples: Record<SectorKey, number>;
+  sector_peer_counts: Record<SectorKey, number>;
   category_multiples: Record<string, number>;
   category_peer_counts: Record<string, number>;
 }
@@ -113,12 +139,19 @@ export interface BoardRow {
   farm_score: number;
   model: {
     peer_multiple: number;
+    multiple_source: string;
+    peer_count: number;
     scale_multiplier: number;
     growth_pct: number;
+    growth_clamped: boolean;
     growth_multiplier: number;
     maturity_multiplier: number;
     chain_multiplier: number;
     age_days: number | null;
+    principal_range: string;
+    gas_budget: string;
+    hold_days: number;
+    exec_chain: string;
   };
   farm_steps: string[];
 }
@@ -139,10 +172,18 @@ export interface RadarRow {
   implied_to_tvl_pct: number;
   farm_score: number;
   peer_multiple: number;
+  multiple_source: string;
+  peer_count: number;
   scale_multiplier: number;
+  growth_pct: number;
+  growth_clamped: boolean;
   growth_multiplier: number;
   maturity_multiplier: number;
   chain_multiplier: number;
+  principal_range: string;
+  gas_budget: string;
+  hold_days: number;
+  exec_chain: string;
 }
 
 export interface LiveRow {
@@ -194,11 +235,15 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
-function median(values: number[]): number {
+/** 15% symmetric trimmed mean in log-residual space: robust to tail outliers and smooth on small peer cohorts. */
+function trimmedMean(values: number[], trimFrac = 0.15): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid]! : 0.5 * (sorted[mid - 1]! + sorted[mid]!);
+  const k = Math.floor(sorted.length * trimFrac);
+  const slice = k > 0 && sorted.length - 2 * k >= 1 ? sorted.slice(k, sorted.length - k) : sorted;
+  let sum = 0;
+  for (const v of slice) sum += v;
+  return sum / slice.length;
 }
 
 /** Whole UTC days from `listedAt` to `asOf`, clamped at zero; null when absent or malformed. */
@@ -212,17 +257,28 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
 
 /**
  * Maps any DefiLlama category string into one of four DeFi business-model archetypes based on
- * fee-velocity and balance-sheet pass-through structure. Purely structural; no protocol names used.
+ * fee-velocity and balance-sheet pass-through structure. Curator/allocator checks precede word-bounded
+ * `chain` matching so categories like `Onchain Capital Allocator` map to `curator`, never `venue`.
  */
 export function sectorArchetype(category: string | null): SectorKey {
   const c = (category ?? '').toLowerCase();
+  if (
+    c.includes('curator') ||
+    c.includes('allocator') ||
+    c.includes('staking') ||
+    c.includes('restak') ||
+    c.includes('wrapper') ||
+    c.includes('incentive')
+  ) {
+    return 'curator';
+  }
   if (
     c.includes('derivative') ||
     c.includes('perpetual') ||
     c.includes('option') ||
     c.includes('prediction') ||
     c.includes('dex') ||
-    c.includes('chain') ||
+    /\bchain\b/.test(c) ||
     c.includes('payment') ||
     c.includes('launchpad') ||
     c.includes('otc') ||
@@ -239,15 +295,7 @@ export function sectorArchetype(category: string | null): SectorKey {
   ) {
     return 'yield';
   }
-  if (
-    c.includes('curator') ||
-    c.includes('allocator') ||
-    c.includes('staking') ||
-    c.includes('restak') ||
-    c.includes('wrapper') ||
-    c.includes('incentive') ||
-    c.includes('bridge')
-  ) {
+  if (c.includes('bridge')) {
     return 'curator';
   }
   return 'credit';
@@ -307,6 +355,7 @@ export function structuralMultipliers(
 ): {
   scaleMult: number;
   growthPct: number;
+  growthClamped: boolean;
   growthMult: number;
   maturityMult: number;
   chainMult: number;
@@ -314,7 +363,12 @@ export function structuralMultipliers(
 } {
   const refFloor = Math.max(1, floorUsd);
   const scaleMult = clamp(Math.pow(Math.max(1, p.tvl_usd) / refFloor, model.scale_exponent - 1), model.scale_min, model.scale_max);
-  const growthPct = clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap);
+  const rawGrowth = finite(p.change_7d, 0);
+  const growthPct = clamp(rawGrowth, model.growth_floor, model.growth_cap);
+  const growthClamped =
+    typeof p.change_7d === 'number' &&
+    Number.isFinite(p.change_7d) &&
+    (p.change_7d < model.growth_floor || p.change_7d > model.growth_cap);
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const ageForModel = age ?? model.unknown_age_days;
   const maturityMult = model.maturity_floor + (clamp(ageForModel, 0, model.maturity_days) / model.maturity_days) * model.maturity_range;
@@ -323,6 +377,7 @@ export function structuralMultipliers(
   return {
     scaleMult,
     growthPct,
+    growthClamped,
     growthMult,
     maturityMult,
     chainMult,
@@ -331,20 +386,27 @@ export function structuralMultipliers(
 }
 
 /**
- * Calibrates Empirical Bayes MCap/TVL multiples directly from the snapshot's own live-token protocols:
- *   Level 0: Global log-median of residual MCap / (TVL x structuralFactors)
- *   Level 1: Sector archetype prior shrunk toward Global log-median (pseudocount = sector_shrinkage)
+ * Calibrates Empirical Bayes MCap/TVL multiples directly from the snapshot's non-bridge, non-CEX
+ * live-token protocols using 15% symmetric trimmed log-means:
+ *   Level 0: Global trimmed log-mean of residual MCap / (TVL x structuralFactors)
+ *   Level 1: Sector archetype prior shrunk toward Global prior (pseudocount = sector_shrinkage)
  *   Level 2: Category multiple shrunk toward Sector prior (pseudocount = category_shrinkage)
  */
 export function calibratePeerMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): { calibration: PeerCalibration; liveCount: number } {
   const livePeers = snapshot.protocols.filter(
-    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX',
+    (p) =>
+      !isPreToken(p) &&
+      p.mcap_usd !== null &&
+      p.mcap_usd > 0 &&
+      p.tvl_usd > 0 &&
+      !EXCLUDED_LIVE_CATEGORIES.has(p.category ?? ''),
   );
 
   if (livePeers.length === 0) {
     const fallback: PeerCalibration = {
       global_base_multiple: 0.22,
       sector_multiples: { venue: 0.36, yield: 0.24, credit: 0.18, curator: 0.12 },
+      sector_peer_counts: { venue: 0, yield: 0, credit: 0, curator: 0 },
       category_multiples: {},
       category_peer_counts: {},
     };
@@ -358,7 +420,7 @@ export function calibratePeerMultiples(snapshot: Snapshot, model: ModelConstants
     return Math.log(ratio);
   });
 
-  const globalLogMed = median(residuals);
+  const globalLogLoc = trimmedMean(residuals, 0.15);
   const bySector: Record<SectorKey, number[]> = { venue: [], yield: [], credit: [], curator: [] };
   const byCat = new Map<string, number[]>();
 
@@ -374,13 +436,15 @@ export function calibratePeerMultiples(snapshot: Snapshot, model: ModelConstants
 
   const sectorLogPriors = {} as Record<SectorKey, number>;
   const sectorMultiples = {} as Record<SectorKey, number>;
+  const sectorPeerCounts = {} as Record<SectorKey, number>;
   for (const sec of ['venue', 'yield', 'credit', 'curator'] as const) {
     const arr = bySector[sec];
-    const med = arr.length > 0 ? median(arr) : globalLogMed;
-    const shrunkLog = (arr.length * med + model.sector_shrinkage * globalLogMed) / (arr.length + model.sector_shrinkage);
+    const loc = arr.length > 0 ? trimmedMean(arr, 0.15) : globalLogLoc;
+    const shrunkLog = (arr.length * loc + model.sector_shrinkage * globalLogLoc) / (arr.length + model.sector_shrinkage);
     sectorLogPriors[sec] = shrunkLog;
     const cap = sec === 'curator' ? Math.min(model.multiple_cap, model.curator_multiple_cap) : model.multiple_cap;
     sectorMultiples[sec] = round4(clamp(Math.exp(shrunkLog), model.multiple_floor, cap));
+    sectorPeerCounts[sec] = arr.length;
   }
 
   const categoryMultiples: Record<string, number> = {};
@@ -388,7 +452,7 @@ export function calibratePeerMultiples(snapshot: Snapshot, model: ModelConstants
   for (const [catKey, arr] of [...byCat.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
     const sec = sectorArchetype(catKey === 'Other' ? null : catKey);
     const prior = sectorLogPriors[sec];
-    const shrunkLog = (arr.length * median(arr) + model.category_shrinkage * prior) / (arr.length + model.category_shrinkage);
+    const shrunkLog = (arr.length * trimmedMean(arr, 0.15) + model.category_shrinkage * prior) / (arr.length + model.category_shrinkage);
     const cap = sec === 'curator' ? Math.min(model.multiple_cap, model.curator_multiple_cap) : model.multiple_cap;
     categoryMultiples[catKey] = round4(clamp(Math.exp(shrunkLog), model.multiple_floor, cap));
     categoryPeerCounts[catKey] = arr.length;
@@ -396,8 +460,9 @@ export function calibratePeerMultiples(snapshot: Snapshot, model: ModelConstants
 
   return {
     calibration: {
-      global_base_multiple: round4(clamp(Math.exp(globalLogMed), model.multiple_floor, model.multiple_cap)),
+      global_base_multiple: round4(clamp(Math.exp(globalLogLoc), model.multiple_floor, model.multiple_cap)),
       sector_multiples: sectorMultiples,
+      sector_peer_counts: sectorPeerCounts,
       category_multiples: categoryMultiples,
       category_peer_counts: categoryPeerCounts,
     },
@@ -405,12 +470,29 @@ export function calibratePeerMultiples(snapshot: Snapshot, model: ModelConstants
   };
 }
 
+/** Resolves a protocol's rounded 4-decimal peer multiple plus explicit calibration provenance. */
+export function peerMultipleInfo(
+  category: string | null,
+  calibration: PeerCalibration,
+): { multiple: number; source: string; peerCount: number } {
+  const catKey = category ?? 'Other';
+  const sec = sectorArchetype(category);
+  const direct = calibration.category_multiples[catKey];
+  const peerCount = calibration.category_peer_counts[catKey] ?? 0;
+  if (direct !== undefined) {
+    const source = peerCount >= 2 ? `${catKey} (${peerCount} peers)` : `${sec} prior (1 peer)`;
+    return { multiple: direct, source, peerCount };
+  }
+  return {
+    multiple: calibration.sector_multiples[sec],
+    source: `${sec} prior (0 peers)`,
+    peerCount: 0,
+  };
+}
+
 /** Resolves a protocol's rounded 4-decimal peer multiple from the snapshot calibration. */
 export function peerMultipleFor(category: string | null, calibration: PeerCalibration): number {
-  const catKey = category ?? 'Other';
-  const direct = calibration.category_multiples[catKey];
-  if (direct !== undefined) return direct;
-  return calibration.sector_multiples[sectorArchetype(category)];
+  return peerMultipleInfo(category, calibration).multiple;
 }
 
 /**
@@ -426,8 +508,11 @@ export function impliedValue(
 ): {
   implied: number;
   peerMult: number;
+  multipleSource: string;
+  peerCount: number;
   scaleMult: number;
   growthPct: number;
+  growthClamped: boolean;
   growthMult: number;
   maturityMult: number;
   chainMult: number;
@@ -437,7 +522,8 @@ export function impliedValue(
 } {
   const age = ageDays(asOf, protocol.listed_at);
   const raw = structuralMultipliers(protocol, age, floorUsd, model);
-  const peerMult = peerMultipleFor(protocol.category, calibration);
+  const peerInfo = peerMultipleInfo(protocol.category, calibration);
+  const peerMult = peerInfo.multiple;
   const scaleMult = round4(raw.scaleMult);
   const growthMult = round4(raw.growthMult);
   const maturityMult = round4(raw.maturityMult);
@@ -447,14 +533,18 @@ export function impliedValue(
   // Farm opportunity score (15..98): rewards high implied FDV/TVL share, non-diluted sweet-spot TVL ($10M-$350M), and positive 7d inflow
   const effNorm = clamp(impliedToTvlPct / 36, 0, 1);
   const tvlMillions = Math.max(1, protocol.tvl_usd / 1e6);
-  const sweetSpot = tvlMillions <= 350 ? clamp(Math.log10(tvlMillions / 4) / 1.95, 0.25, 1) : clamp(1 - Math.log10(tvlMillions / 350) * 0.45, 0.25, 1);
+  const sweetSpot =
+    tvlMillions <= 350 ? clamp(Math.log10(tvlMillions / 4) / 1.95, 0.25, 1) : clamp(1 - Math.log10(tvlMillions / 350) * 0.45, 0.25, 1);
   const momNorm = clamp((raw.growthPct + 20) / 60, 0, 1);
-  const farmScore = Math.round(clamp((0.50 * effNorm + 0.28 * sweetSpot + 0.22 * momNorm) * 100, 15, 98));
+  const farmScore = Math.round(clamp((0.5 * effNorm + 0.28 * sweetSpot + 0.22 * momNorm) * 100, 15, 98));
   return {
     implied,
     peerMult,
+    multipleSource: peerInfo.source,
+    peerCount: peerInfo.peerCount,
     scaleMult,
     growthPct: round2(raw.growthPct),
+    growthClamped: raw.growthClamped,
     growthMult,
     maturityMult,
     chainMult,
@@ -464,25 +554,85 @@ export function impliedValue(
   };
 }
 
-/** Selects the lowest-gas execution chain when a protocol deploys across multiple chains, else its primary chain. */
-export function executionChainOf(chains: string[]): { primary: string; execChain: string; lowGas: boolean } {
-  if (chains.length === 0) return { primary: 'its main chain', execChain: 'its main chain', lowGas: false };
+const ULTRA_GAS_CHAINS = new Set([
+  'Base', 'Arbitrum', 'Optimism', 'Solana', 'Sui', 'Aptos', 'Monad', 'Sonic', 'Ink',
+  'Unichain', 'Sei', 'Stellar', 'Algorand', 'Flare',
+]);
+
+const MODERATE_GAS_CHAINS = new Set([
+  'Polygon', 'Avalanche', 'Berachain', 'Linea', 'Scroll', 'Mantle', 'Blast',
+  'Plume Mainnet', 'Binance', 'Starknet',
+]);
+
+/** Selects the lowest-gas execution chain across 3 fee regimes when multi-chain, else its primary chain. */
+export function executionChainOf(chains: string[]): {
+  primary: string;
+  execChain: string;
+  lowGas: boolean;
+  gasTier: GasTier;
+} {
+  if (chains.length === 0) {
+    return { primary: 'Ethereum', execChain: 'Ethereum', lowGas: false, gasTier: 'l1' };
+  }
   const primary = chains[0]!;
-  const lowGasSet = new Set([
-    'Base', 'Arbitrum', 'Optimism', 'Solana', 'Sui', 'Aptos', 'Monad', 'Sonic', 'Ink',
-    'Unichain', 'Polygon', 'Avalanche', 'Stellar', 'Algorand', 'Flare', 'Berachain',
-    'Linea', 'Scroll', 'Mantle', 'Blast', 'Plume Mainnet', 'Binance', 'Sei', 'Starknet',
-  ]);
-  const preferred = chains.find((c) => lowGasSet.has(c)) ?? primary;
-  const isL1Heavy = preferred === 'Ethereum' || preferred === 'Bitcoin';
-  return { primary, execChain: preferred, lowGas: !isL1Heavy };
+  const ultra = chains.find((c) => ULTRA_GAS_CHAINS.has(c));
+  if (ultra !== undefined) {
+    return { primary, execChain: ultra, lowGas: true, gasTier: 'ultra' };
+  }
+  const mod = chains.find((c) => MODERATE_GAS_CHAINS.has(c));
+  if (mod !== undefined) {
+    return { primary, execChain: mod, lowGas: true, gasTier: 'moderate' };
+  }
+  const isHeavyL1 = primary === 'Ethereum' || primary === 'Bitcoin';
+  return {
+    primary,
+    execChain: primary,
+    lowGas: !isHeavyL1,
+    gasTier: isHeavyL1 ? 'l1' : 'moderate',
+  };
 }
 
-export function capitalPlanFor(tvlUsd: number): { capital: number; minHoldDaysBonus: number } {
-  if (tvlUsd >= 1_500_000_000) return { capital: 1000, minHoldDaysBonus: 0 };
-  if (tvlUsd >= 350_000_000) return { capital: 500, minHoldDaysBonus: 0 };
-  if (tvlUsd >= 75_000_000) return { capital: 250, minHoldDaysBonus: 15 };
-  return { capital: 150, minHoldDaysBonus: 15 };
+export function capitalPlanFor(tvlUsd: number): {
+  capital: number;
+  principalRange: string;
+  rebalanceAmount: string;
+  crowdLabel: string;
+  minHoldDaysBonus: number;
+} {
+  if (tvlUsd >= 1_500_000_000) {
+    return {
+      capital: 1500,
+      principalRange: '$1,000-$2,500',
+      rebalanceAmount: '$150-$250',
+      crowdLabel: 'mega-TVL ($1.5B+ crowded pool)',
+      minHoldDaysBonus: 0,
+    };
+  }
+  if (tvlUsd >= 350_000_000) {
+    return {
+      capital: 800,
+      principalRange: '$600-$1,200',
+      rebalanceAmount: '$75-$150',
+      crowdLabel: 'large-TVL ($350M-$1.5B pool)',
+      minHoldDaysBonus: 0,
+    };
+  }
+  if (tvlUsd >= 75_000_000) {
+    return {
+      capital: 400,
+      principalRange: '$300-$600',
+      rebalanceAmount: '$40-$80',
+      crowdLabel: 'mid-TVL ($75M-$350M sweet-spot)',
+      minHoldDaysBonus: 15,
+    };
+  }
+  return {
+    capital: 200,
+    principalRange: '$150-$300',
+    rebalanceAmount: '$25-$50',
+    crowdLabel: 'early sub-$75M pool',
+    minHoldDaysBonus: 15,
+  };
 }
 
 export function holdDaysFor(age: number | null, bonus: number): number {
@@ -490,100 +640,186 @@ export function holdDaysFor(age: number | null, bonus: number): number {
   return Math.min(75, base + bonus);
 }
 
-/** Formats a single farm step within the gate's strict 20..600 character rule. */
+/** Co-generated farm summary figures shared by BoardRow.model, RadarRow, and farmSteps(). */
+export function farmPlanMeta(p: Pick<SnapshotProtocol, 'chains' | 'tvl_usd'>, age: number | null): FarmPlanMeta {
+  const ch = executionChainOf(p.chains);
+  const cap = capitalPlanFor(p.tvl_usd);
+  const holdDays = holdDaysFor(age, cap.minHoldDaysBonus);
+  const setupGas =
+    ch.gasTier === 'ultra' ? '$0.05-$0.35' : ch.gasTier === 'moderate' ? '$0.25-$0.90' : '$4-$9 L1 (<15 gwei)';
+  const txGas = ch.gasTier === 'ultra' ? '$0.03-$0.20' : ch.gasTier === 'moderate' ? '$0.15-$0.55' : '$2.50-$6 L1';
+  const revokeGas = ch.gasTier === 'ultra' ? '$0.02-$0.10' : ch.gasTier === 'moderate' ? '$0.10-$0.30' : '$1-$2.50 L1';
+  const gasBudget = ch.gasTier === 'ultra' ? '$0.45-$1.80' : ch.gasTier === 'moderate' ? '$1.40-$4.50' : '$16-$38 L1';
+  const runwayLabel =
+    age === null
+      ? 'unlisted-date cohort'
+      : age < 180
+        ? `early ${age}d Season-1 window`
+        : age < 540
+          ? `mid-runway ${age}d multi-epoch`
+          : `mature ${age}d late-snapshot`;
+  return {
+    principal_range: cap.principalRange,
+    rebalance_amount: cap.rebalanceAmount,
+    crowd_label: cap.crowdLabel,
+    gas_tier: ch.gasTier,
+    setup_gas: setupGas,
+    tx_gas: txGas,
+    revoke_gas: revokeGas,
+    gas_budget: gasBudget,
+    hold_days: holdDays,
+    runway_label: runwayLabel,
+    primary_chain: ch.primary,
+    exec_chain: ch.execChain,
+  };
+}
+
+/** Formats a single farm step within the strict 40..560 character window (gate allows 20..600). */
 export function stepText(step: FarmStep): string {
   let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`.trim();
-  if (s.length > 600) s = `${s.slice(0, 596)}...`;
-  if (s.length < 20) s = `${s} Maintain active position through snapshot.`;
+  if (s.length > 560) s = `${s.slice(0, 557)}...`;
+  if (s.length < 40) s = `${s} Hold active position through official snapshot.`;
   return s;
 }
 
 /**
- * Generates six concrete, non-slogan farm steps tailored to the protocol's category, chains, TVL,
- * tokenless runway, and gas environment. Identical logic runs in dashboard/app.js.
+ * Generates six deeply differentiated farm steps tailored to mechanism archetype, chain gas regime,
+ * TVL crowding tier, and tokenless runway age. Every step states concrete Principal Range, Gas Budget,
+ * Minimum Hold / Frequency Time, and Risk Action. Identical logic runs in dashboard/app.js.
  */
 export function farmSteps(p: Pick<SnapshotProtocol, 'name' | 'category' | 'chains' | 'tvl_usd'>, age: number | null): FarmStep[] {
-  const { primary, execChain, lowGas } = executionChainOf(p.chains);
-  const { capital, minHoldDaysBonus } = capitalPlanFor(p.tvl_usd);
-  const holdDays = holdDaysFor(age, minHoldDaysBonus);
-  const setupGas = lowGas ? '$0.15-$0.80 in L2/alt-L1 gas' : '$4-$10 in L1 gas (execute during sub-15 gwei UTC off-peak)';
-  const weeklyGas = lowGas ? '$0.10-$0.40 per interaction' : '$2-$5 per on-chain interaction';
+  const m = farmPlanMeta(p, age);
+  const pr = m.principal_range;
+  const rb = m.rebalance_amount;
+  const ex = m.exec_chain;
+  const pri = m.primary_chain;
+  const hd = m.hold_days;
+  const rw = m.runway_label;
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
 
-  let coreAction: string;
-  let cadenceAction: string;
+  const routeBase =
+    pri !== ex
+      ? `Fund dedicated wallet with ${pr} on ${ex} (routed over ${pri} for lower gas in ${name}'s ${m.crowd_label})`
+      : `Fund clean non-sybil wallet with ${pr} plus gas on ${ex} for ${name} (${m.crowd_label})`;
+
+  let preRisk: string;
+  let core: string;
+  let cadence: string;
+  let twab: string;
+  let risk: string;
+  let tge: string;
 
   if (c.includes('curator') || c.includes('allocator')) {
-    coreAction = `Deposit $${capital} of USDC or WETH directly into ${name}'s flagship curated vault on ${execChain} and hold the native vault share receipt in your wallet without transferring it to unindexed third-party wrappers.`;
-    cadenceAction = `Rebalance or add a $${Math.max(25, Math.round(capital * 0.1))} top-up once every two weeks on ${execChain} and check vault utilization so points or share-days accrue across consecutive epoch snapshots.`;
+    preRisk = 'Risk: verify vault deposit cap headroom and curator timelock contract before token approval.';
+    core = `Deposit ${pr} USDC/WETH into ${name}'s flagship curated vault on ${ex}. Risk: hold raw ERC-4626 shares in self-custody; avoid unindexed wrappers.`;
+    cadence = `Add ${rb} top-up or compound ${name} vault yield bi-weekly on ${ex} across ${pr} stake. Risk: skip rebalance whenever underlying utilization >92%.`;
+    twab = `Hold ${pr} ${name} vault shares uninterrupted >=${hd}d (${rw}) so share-day TWAB clears snapshots. Risk: never transfer receipts mid-epoch or multipliers reset.`;
+    risk = `Monitor ${name} curator timelock proposals & market allocations weekly on ${pr}. Risk: revoke approvals and exit if bad-debt pause or cap freeze triggers.`;
+    tge = `Post-TGE snapshot, claim ${name} via official docs contract on ${ex} and redeem ${pr} shares to underlying. Risk: reject permit phish & check queue liquidity.`;
   } else if (c.includes('lend') || c.includes('collateral') || c.includes('uncollateralized')) {
-    coreAction = `Supply $${capital} of blue-chip collateral (USDC or WETH) to ${name} on ${execChain} and open a conservative 30% LTV borrow loop so both supply and borrow volume register, keeping health factor above 1.85.`;
-    cadenceAction = `Repay 10% of borrowed balance and re-borrow bi-weekly on ${execChain} while claiming any accrued base yield to establish recurring active-borrower history.`;
+    preRisk = 'Risk: inspect isolated market oracle feed and borrow cap headroom before supplying.';
+    core = `Supply ${pr} blue-chip collateral to ${name} (${ex}) and borrow <=30% LTV correlated asset. Risk: maintain health factor >=1.85 against volatility wicks.`;
+    cadence = `Repay 15% of ${name} debt and re-draw ${rb} bi-weekly on ${ex} to log active turnover on ${pr}. Risk: pause borrowing if utilization crosses >85% APR kink.`;
+    twab = `Keep ${pr} net supply + borrow on ${name} open >=${hd}d (${rw}) for interest-weighted epoch points. Risk: hold 20% liquid buffer against rate spikes.`;
+    risk = `Track ${name} health factor & oracle deviation alerts weekly on ${pr} (${ex}). Risk: repay debt to HF >2.2 if collateral drops >15% or depegs >1.5%; revoke spenders.`;
+    tge = `After ${name} TGE snapshot lock, claim tokens on ${ex}, repay full borrow balance, and withdraw ${pr} collateral. Risk: clear residual dust debt completely.`;
   } else if (c.includes('cdp') || c.includes('stable')) {
-    coreAction = `Lock $${capital} of collateral in ${name} on ${execChain} to mint its native stable asset at a 220%+ collateralization ratio, then stake or LP the minted stable in ${name}'s native stability or savings module.`;
-    cadenceAction = `Adjust collateral buffer if asset volatility exceeds 15% and complete one native mint, swap, or stability-pool compound every 14 days on ${execChain}.`;
+    preRisk = 'Risk: verify collateral liquidation ratio and stability-pool depth before locking.';
+    core = `Lock ${pr} collateral in ${name} (${ex}) to mint native stable at >=220% CR and stake in savings/stability pool. Risk: avoid thin-DEX recursive loops.`;
+    cadence = `Compound ${name} stability yield and run one ${rb} native stable swap/mint every 14d on ${ex} (${pr} trove). Risk: add margin whenever CR drifts <195%.`;
+    twab = `Sustain ${name} minted debt + stability deposit on ${pr} for >=${hd}d (${rw}) across epoch checkpoints. Risk: set competitive fee tier against early redemption.`;
+    risk = `Audit ${name} stablecoin DEX peg depth & CR weekly on ${pr}. Risk: unwind debt if stablecoin depegs >2.0% or CR <180%, and revoke stale router approvals.`;
+    tge = `Post-TGE snapshot, claim ${name} on ${ex}, unstake minted stable, and repay debt to unlock ${pr} collateral. Risk: acquire debt payoff at <=0.20% slippage.`;
   } else if (c.includes('perpetual') || c.includes('derivative') || c.includes('option')) {
-    coreAction = `Deposit $${capital} of USDC margin into ${name} on ${execChain} and place maker-limit orders on liquid BTC or ETH contracts at <=2x effective leverage, offsetting directional delta rather than holding naked leverage.`;
-    cadenceAction = `Generate 2-3 resting maker fills and hold an overnight low-leverage hedged position twice per week so both maker volume and open-interest duration are scored.`;
+    preRisk = 'Risk: isolate margin in a dedicated sub-account so wallet assets stay ring-fenced.';
+    core = `Deposit ${pr} USDC margin on ${name} (${ex}) and post maker-limit orders on BTC/ETH at <=2x leverage. Risk: delta-hedge directional exposure against spot.`;
+    cadence = `Log 2-3 resting maker fills (${rb} clips) on ${name} twice weekly (${ex}) keeping ${pr} equity active. Risk: hold positions >15 min against wash filters.`;
+    twab = `Maintain ${pr} ${name} margin equity + recurring overnight hedged OI across >=${hd}d (${rw}). Risk: cap overnight OI <=1.5x margin against liquidation wicks.`;
+    risk = `Check ${name} 8h funding rates & ADL queue indicator twice weekly on ${pr}. Risk: flatten hedge if annualized funding flips <-15% for >48h or insurance thins.`;
+    tge = `At ${name} TGE, close hedged OI via limit orders, claim via verified contract on ${ex}, and withdraw ${pr} margin. Risk: never sign blind EIP-712 permits.`;
   } else if (c.includes('basis')) {
-    coreAction = `Mint or deposit $${capital} into ${name}'s delta-neutral basis vault on ${execChain} and lock or stake the yield-bearing receipt in the protocol's longest non-penalized points tier.`;
-    cadenceAction = `Verify funding-rate regime weekly; when 7-day funding turns negative for >72 hours, rotate to ${name}'s liquid unstaked receipt tier rather than force-exiting early.`;
+    preRisk = 'Risk: verify exchange custody attestation and unstaking cooldown period before minting.';
+    core = `Mint/deposit ${pr} into ${name}'s delta-neutral basis vault on ${ex} and stake receipt in points tier. Risk: cap lockup to <=30d liquid tranche.`;
+    cadence = `Verify ${name} epoch points weekly and compound ${rb} unlocked yield bi-weekly on ${ex} (${pr} base). Risk: avoid decaying YT leverage near maturity.`;
+    twab = `Hold ${pr} staked ${name} basis receipt uninterrupted >=${hd}d (${rw}) to preserve tier multipliers. Risk: trigger cooldown only after confirmed snapshot.`;
+    risk = `Track ${name} 7d perp funding & reserve backing weekly on ${pr}. Risk: rotate from locked tier to liquid receipt if funding stays negative >72h; revoke routers.`;
+    tge = `Post-TGE snapshot, finish ${name} cooldown, claim tokens on ${ex}, and redeem ${pr} receipt at par (or DEX <=0.15% spread). Risk: skip instant-exit fee haircuts.`;
   } else if (c.includes('dex') || c.includes('liquidity manager')) {
-    coreAction = `Provide $${capital} of two-sided liquidity into ${name}'s deepest fee-generating pair (USDC/native or correlated pair) on ${execChain} and route 2-3 organic swaps through ${name}'s own router.`;
-    cadenceAction = `Collect accrued LP fees and execute one organic swap on ${execChain} every 7-10 days, keeping range width wide enough to avoid frequent impermanent-loss rebalancing.`;
+    preRisk = 'Risk: confirm canonical pool fee tier and token contract addresses before adding LP.';
+    core = `Seed ${pr} two-sided LP in ${name}'s deepest correlated/major pair on ${ex} + 2 router swaps. Risk: set wide +/-10% ticks (or stable pair) to curb IL.`;
+    cadence = `Harvest LP fees every 10-14d and route ${rb} organic swap via ${name} on ${ex} (${pr} LP kept). Risk: enforce <=0.30% max slippage against MEV sandwiches.`;
+    twab = `Keep ${pr} in-range ${name} LP active >=${hd}d (${rw}) so fee-weighted duration beats JIT mercenaries. Risk: widen ticks rather than pulling LP in 10% swings.`;
+    risk = `Inspect ${name} tick concentration, pair correlation & approvals weekly on ${pr} (${ex}). Risk: pull LP if either asset depegs >4% or pool TVL drops >40% in 48h.`;
+    tge = `After ${name} TGE snapshot, claim via verified contract on ${ex} and burn ${pr} LP during calm spreads. Risk: set strict min-amount-out guards on LP removal.`;
   } else if (c.includes('prediction')) {
-    coreAction = `Fund $${capital} of USDC on ${name} (${execChain}) and place resting two-sided limit orders near mid-price across 3-5 high-volume markets with clear resolution criteria and >14 days to expiry.`;
-    cadenceAction = `Rotate resolved market proceeds into 2 new active markets each week to build distinct-market count, maker liquidity score, and cumulative notional volume.`;
+    preRisk = 'Risk: read oracle resolution source (UMA/official feed) and dispute rules before funding.';
+    core = `Fund ${pr} USDC on ${name} (${ex}) and quote two-sided resting limit orders across 3-5 liquid markets (>14d expiry). Risk: cap single event <=25% of ${pr}.`;
+    cadence = `Recycle ${rb} settled shares weekly into 2 new ${name} markets on ${ex} to grow ${pr} maker breadth. Risk: pull quotes 24h before ambiguous rulings.`;
+    twab = `Sustain ${pr} resting ${name} liquidity + active positions >=${hd}d (${rw}) for multi-week trader scoring. Risk: diversify topics so 1 dispute never freezes ${pr}.`;
+    risk = `Monitor ${name} oracle dispute challenges & orderbook spreads weekly on ${pr}. Risk: cancel maker orders ahead of binary macro prints and revoke idle spenders.`;
+    tge = `Post-TGE snapshot, cancel open quotes on ${name}, redeem settled shares, claim tokens on ${ex}, and withdraw ${pr} USDC. Risk: avoid clone claim domains.`;
   } else if (c.includes('rwa')) {
-    coreAction = `Confirm wallet eligibility on ${name}'s official portal (permissionless secondary pool vs KYC primary mint), then acquire or mint $${capital} of ${name}'s yield-bearing RWA token on ${execChain}.`;
-    cadenceAction = `Hold the RWA receipt continuously in self-custody or supply it to ${name}'s designated composable liquidity pool on ${execChain}, verifying NAV redemption liquidity bi-weekly.`;
+    preRisk = 'Risk: check portal KYC/eligibility vs permissionless DEX pool and read NAV attestation.';
+    core = `Acquire or mint ${pr} of ${name}'s yield-bearing RWA token on ${ex}. Risk: confirm secondary pool depth covers >=5x your ${pr} size before entry.`;
+    cadence = `Hold ${pr} RWA receipt in self-custody or ${name}'s approved composable pool on ${ex}, verifying ${rb} yield bi-weekly. Risk: never loop RWA >50% LTV.`;
+    twab = `Retain ${pr} ${name} RWA balance >=${hd}d (${rw}) through monthly NAV & points attestations. Risk: respect T+1 to T+5 primary redemption calendars.`;
+    risk = `Audit ${name} reserve reports, custodian split & secondary NAV spread weekly on ${pr}. Risk: exit via DEX if discount-to-NAV >1.5% or redemption gates tighten.`;
+    tge = `After ${name} TGE snapshot, claim via official portal on ${ex} and redeem ${pr} RWA at T+1/T+3 NAV (or DEX <=0.10% spread). Risk: check cutoff windows.`;
   } else if (c.includes('restak') || c.includes('staking')) {
-    coreAction = `Stake or restake $${capital} worth of the underlying native asset through ${name} on ${execChain}, delegating to an active verified operator with <10% commission.`;
-    cadenceAction = `Check operator uptime and restaking points multiplier every two weeks, compounding any liquid reward distributions on ${execChain}.`;
+    preRisk = 'Risk: audit operator slashing history, <10% commission, and withdrawal queue length first.';
+    core = `Stake/restake ${pr} native asset through ${name} (${ex}) across 1-2 verified operators. Risk: skip unvetted AVS sets with live slashing penalties.`;
+    cadence = `Compound ${rb} ${name} reward distributions and verify multiplier bi-weekly on ${ex} (${pr} stake). Risk: rebalance if one operator exceeds 35% share.`;
+    twab = `Keep ${pr} delegated ${name} stake uninterrupted >=${hd}d (${rw}) so point-hours accrue linearly. Risk: budget 7-14d unbonding queue into liquidity horizon.`;
+    risk = `Check ${name} operator uptime (>99%), AVS slashing notices & peg weekly on ${pr}. Risk: queue exit if secondary peg discount >2.0% and revoke spenders.`;
+    tge = `Post-TGE snapshot, claim ${name} on ${ex} and use native unbonding queue for ${pr} principal instead of thin DEX dumps. Risk: verify claim bytecode.`;
   } else if (c.includes('chain') || c.includes('payment')) {
-    coreAction = `Bridge $${capital} of canonical USDC or native gas onto ${primary} via its official canonical bridge and deploy liquidity across at least two native ecosystem contracts tracked under ${name}.`;
-    cadenceAction = `Maintain active wallet cadence across 4+ distinct weeks on ${primary} (1-2 native transfers, swaps, or contract calls per week) with at least $20 of resting balance.`;
+    const net = pri;
+    preRisk = `Risk: bridge exclusively through ${net}'s official canonical bridge; avoid unverified 3rd-party bridges.`;
+    core = `Bridge ${pr} canonical USDC/native asset onto ${net} and deploy across >=2 native ${name} dApps (LP + lend). Risk: keep $15 native gas reserve for exits.`;
+    cadence = `Execute 2 organic txs weekly (${rb} swap, lend, or vote) across ${name} on ${net} alongside ${pr} TVL for 4+ weeks. Risk: space calls naturally; no bursts.`;
+    twab = `Retain ${pr} bridged liquidity on ${name} (${net}) >=${hd}d (${rw}) spanning >=2 calendar months. Risk: avoid pre-snapshot round-trip bridge clawbacks.`;
+    risk = `Cap ${name} (${net}) exposure on ${pr} <10% of liquid net worth and revoke dApp approvals weekly. Risk: keep canonical escape route tested against downtime.`;
+    tge = `At ${name} TGE, claim on ${net} keeping $10 gas buffer, unwind dApp LPs, and canonical-bridge ${pr} out after peak gas. Risk: skip hour-1 phishing links.`;
   } else {
-    coreAction = `Supply $${capital} of USDC into ${name}'s primary liquidity vault or pool on ${execChain} and retain the protocol receipt token directly in your farming wallet.`;
-    cadenceAction = `Complete one qualifying contract interaction (compound, rebalance, or governance/gauge vote) on ${execChain} every 10-14 days to sustain multi-week activity.`;
+    preRisk = 'Risk: verify vault strategy audit report and zero-penalty withdrawal terms before deposit.';
+    core = `Supply ${pr} USDC/WETH into ${name}'s primary vault on ${ex} and hold native receipt in wallet. Risk: avoid locking into illiquid wrapper pools.`;
+    cadence = `Compound ${name} yield or add ${rb} every 14d on ${ex} to keep ${pr} active across consecutive epochs. Risk: enforce <=0.25% deposit/swap slippage guard.`;
+    twab = `Hold ${pr} ${name} vault receipt uninterrupted >=${hd}d (${rw}) to clear anti-mercenary TWAB checks. Risk: keep receipts in one wallet; never split mid-season.`;
+    risk = `Audit ${name} strategy allocations, admin timelocks & token allowances weekly on ${pr} (${ex}). Risk: withdraw if pool TVL drops >35% in 7d and revoke spenders.`;
+    tge = `After ${name} TGE snapshot lock, verify claim contract via DefiLlama, execute zero-permit claim on ${ex}, and withdraw ${pr}. Risk: pay zero upfront claim fees.`;
   }
-
-  const routeNote =
-    primary !== execChain
-      ? `Provision a dedicated hardware-backed wallet and fund $${capital + 15} on ${execChain} (chosen over ${primary} for lower execution gas while still counted in ${name}'s multi-chain TVL).`
-      : `Provision a dedicated hardware-backed wallet with clean funding history (no shared sybil dust transfers) and bridge $${capital + 15} plus native gas onto ${execChain}.`;
 
   return [
     {
-      text: routeNote,
-      cost: setupGas,
-      time: '10 minutes once',
+      text: `${routeBase}. ${preRisk}`,
+      cost: `${m.setup_gas} setup gas (${pr} staged)`,
+      time: `10-15 min once (day 1 of ${hd}d plan)`,
     },
     {
-      text: coreAction,
-      cost: `$${capital} principal committed + ${setupGas}`,
-      time: '15 minutes setup',
+      text: core,
+      cost: `${pr} principal + ${m.setup_gas} gas`,
+      time: `15 min setup (${hd}d min hold)`,
     },
     {
-      text: cadenceAction,
-      cost: weeklyGas,
-      time: '10 minutes bi-weekly',
+      text: cadence,
+      cost: `${m.tx_gas} per tx (${pr} active)`,
+      time: `10 min bi-weekly across ${hd}d`,
     },
     {
-      text: `Keep the $${capital} core position uninterrupted for at least ${holdDays} days so time-weighted average balance (TWAB) clears multi-epoch anti-mercenary snapshots.`,
-      cost: `opportunity cost on $${capital} principal (offset by native base yield)`,
-      time: `${holdDays} days passive hold`,
+      text: twab,
+      cost: `${m.tx_gas} checkpoint gas (${pr} held)`,
+      time: `${hd}d continuous TWAB hold`,
     },
     {
-      text: `Audit smart-contract exposure weekly: cap single-protocol allocation below 10% of liquid net worth and revoke unused token allowances after setup.`,
-      cost: lowGas ? 'under $0.10 to revoke allowances' : '$1-$3 to revoke allowances',
-      time: '5 minutes weekly',
+      text: risk,
+      cost: `${m.revoke_gas} revoke/alert gas (${pr})`,
+      time: `5 min weekly across ${hd}d`,
     },
     {
-      text: `At TGE announcement, verify the claim contract solely from ${name}'s official docs and DefiLlama listing, execute a read-only/zero-permit claim, and stage principal withdrawal after snapshot lock.`,
-      cost: `${setupGas} at claim/unwind; never pay upfront claim fees`,
-      time: '15 minutes at TGE',
+      text: tge,
+      cost: `${m.setup_gas} claim/unwind gas (${pr})`,
+      time: `15 min post-${hd}d TGE unwind`,
     },
   ];
 }
@@ -622,7 +858,8 @@ export function buildBoard(snapshot: Snapshot, calibration: PeerCalibration, mod
 
   const scored = [...chosen.values()].map((p) => {
     const v = impliedValue(p, snapshot.as_of, snapshot.floor_usd, calibration, model);
-    return { p, ...v };
+    const fm = farmPlanMeta(p, v.age);
+    return { p, ...v, fm };
   });
 
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -648,21 +885,27 @@ export function buildBoard(snapshot: Snapshot, calibration: PeerCalibration, mod
     farm_score: s.farmScore,
     model: {
       peer_multiple: s.peerMult,
+      multiple_source: s.multipleSource,
+      peer_count: s.peerCount,
       scale_multiplier: s.scaleMult,
       growth_pct: s.growthPct,
+      growth_clamped: s.growthClamped,
       growth_multiplier: s.growthMult,
       maturity_multiplier: s.maturityMult,
       chain_multiplier: s.chainMult,
       age_days: s.age,
+      principal_range: s.fm.principal_range,
+      gas_budget: s.fm.gas_budget,
+      hold_days: s.fm.hold_days,
+      exec_chain: s.fm.exec_chain,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
 
 export function liveRows(snapshot: Snapshot): LiveRow[] {
-  const excludedLiveCats = new Set(['CEX', 'Bridge', 'Canonical Bridge', 'Cross Chain Bridge']);
   return snapshot.protocols
-    .filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && !excludedLiveCats.has(p.category ?? ''))
+    .filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && !EXCLUDED_LIVE_CATEGORIES.has(p.category ?? ''))
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, LIVE_BENCH_ROWS)
     .map((p) => ({
@@ -696,10 +939,18 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_to_tvl_pct: row.implied_to_tvl_pct,
     farm_score: row.farm_score,
     peer_multiple: row.model.peer_multiple,
+    multiple_source: row.model.multiple_source,
+    peer_count: row.model.peer_count,
     scale_multiplier: row.model.scale_multiplier,
+    growth_pct: row.model.growth_pct,
+    growth_clamped: row.model.growth_clamped,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     chain_multiplier: row.model.chain_multiplier,
+    principal_range: row.model.principal_range,
+    gas_budget: row.model.gas_budget,
+    hold_days: row.model.hold_days,
+    exec_chain: row.model.exec_chain,
   };
 }
 
@@ -796,10 +1047,16 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0 || r.implied_value_usd > 100_000_000_000_000) {
       return `${r.slug} has out-of-range implied_value_usd ${r.implied_value_usd}`;
     }
-    if (r.farm_steps.length < 3 || r.farm_steps.length > 12) return `${r.slug} has ${r.farm_steps.length} farm_steps`;
+    if (!r.model.multiple_source || !r.model.principal_range || !r.model.gas_budget || r.model.hold_days <= 0) {
+      return `${r.slug} lacks co-generated provenance or farm metadata`;
+    }
+    if (r.farm_steps.length !== 6) return `${r.slug} has ${r.farm_steps.length} farm_steps (expected 6)`;
     for (const s of r.farm_steps) {
       const t = s.trim();
-      if (t.length < 20 || t.length > 600) return `${r.slug} has farm step of trimmed length ${t.length}`;
+      if (t.length < 40 || t.length > 560) return `${r.slug} has farm step of trimmed length ${t.length} (expected 40..560)`;
+      if (!t.includes('$') || !t.includes('Risk:') || !t.includes('Cost:') || !t.includes('Time:')) {
+        return `${r.slug} farm step lacks quantified cost, time, or risk clause`;
+      }
     }
   }
   return null;

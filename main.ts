@@ -1,23 +1,26 @@
 // Token Launch Radar entrypoint (Node 22+, standard library only, deterministic execution).
 //
 // Reads /input/snapshot.json (or --input / MAKEFUN_INPUT_DIR), calibrates Empirical Bayes peer multiples
-// from the snapshot's live-token cohort, ranks pre-token protocols by implied launch valuation, writes
-// /output/board.json and /output/data.js, copies dashboard/ and screenshots/ into /output, and writes
-// /output/dossier.json via vendor/makefun-board.ts.
+// from the snapshot's non-wrapper live-token cohort, ranks pre-token protocols by implied launch valuation,
+// enforces strict gate & safety guardrails (100% watchlist coverage, zero http(s):// in dashboard/,
+// dossier.text <= 62,000 UTF-8 bytes with zero truncation, dossier.json <= 1,572,864 bytes), and writes
+// /output/board.json, /output/data.js, /output/dashboard/, /output/screenshots/, and /output/dossier.json.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
-import { buildDossier } from './vendor/makefun-board.ts';
+import { TEXT_FILE, buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 
 const TEXT_MAX_BYTES = 65_536;
+const TEXT_SAFE_MAX_BYTES = 62_000;
 const DOSSIER_GATE_MAX_BYTES = 1_572_864;
 const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
 const DASHBOARD_CAPS = { max_files: 400, max_bytes: 4_194_304 };
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const HTTP_URL_RE = /https?:\/\//i;
 
 function arg(name: string, fallback: string): string {
   const at = process.argv.indexOf(`--${name}`);
@@ -43,6 +46,18 @@ if (issue !== null) {
   process.exit(1);
 }
 
+const coveredWatchlist = board.filter((r) => r.on_watchlist).length;
+if (coveredWatchlist !== snapshot.watchlist.length) {
+  process.stderr.write(
+    `token-radar: watchlist coverage mismatch (${coveredWatchlist} covered vs ${snapshot.watchlist.length} expected)\n`,
+  );
+  process.exit(1);
+}
+if (board.some((r) => r.token_status !== 'pre-token' || r.mcap_usd !== null || r.gecko_id !== null || r.symbol !== null)) {
+  process.stderr.write('token-radar: live-token protocol leaked onto pre-token board\n');
+  process.exit(1);
+}
+
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
 writeFileSync(join(outDir, 'data.js'), dataScript(radar));
@@ -63,8 +78,19 @@ function copyPlainFiles(from: string, to: string): string[] {
   return copied;
 }
 
-const dashFiles = copyPlainFiles(join(here, 'dashboard'), join(outDir, 'dashboard'));
+const dashOutDir = join(outDir, 'dashboard');
+const dashFiles = copyPlainFiles(join(here, 'dashboard'), dashOutDir);
 const shotFiles = copyPlainFiles(join(here, 'screenshots'), join(outDir, 'screenshots'));
+
+// Hard gate guardrail: zero http:// or https:// strings anywhere in dashboard/ text source files.
+for (const name of dashFiles) {
+  if (!TEXT_FILE.test(name)) continue;
+  const content = readFileSync(join(dashOutDir, name), 'utf8');
+  if (HTTP_URL_RE.test(content)) {
+    process.stderr.write(`token-radar: forbidden http(s):// reference found in dashboard/${name}\n`);
+    process.exit(1);
+  }
+}
 
 if (shotFiles.length < 3 || shotFiles.length > 4) {
   process.stderr.write(`token-radar: screenshots/ holds ${shotFiles.length} images (expected 3..4)\n`);
@@ -86,10 +112,24 @@ if (dossierBytes.byteLength > DOSSIER_GATE_MAX_BYTES) {
   process.stderr.write(`token-radar: dossier.json is ${dossierBytes.byteLength} bytes (max ${DOSSIER_GATE_MAX_BYTES})\n`);
   process.exit(1);
 }
+
+const parsedDossier = JSON.parse(new TextDecoder('utf-8').decode(dossierBytes)) as { text: string };
+const dossierTextBytes = Buffer.byteLength(parsedDossier.text, 'utf8');
+if (
+  dossierTextBytes > TEXT_SAFE_MAX_BYTES ||
+  parsedDossier.text.includes('[Cut at ') ||
+  parsedDossier.text.includes('lines not shown.]')
+) {
+  process.stderr.write(
+    `token-radar: dossier.text is ${dossierTextBytes} UTF-8 bytes (safe max ${TEXT_SAFE_MAX_BYTES}; cut=${parsedDossier.text.includes('[Cut at ')})\n`,
+  );
+  process.exit(1);
+}
+
 writeFileSync(join(outDir, 'dossier.json'), dossierBytes);
 
 process.stdout.write(
-  `token-radar (${radar.model_version}): ${snapshot.protocols.length} protocols read, ${snapshot.watchlist.length} watchlist covered, ` +
+  `token-radar (${radar.model_version}): ${snapshot.protocols.length} protocols read, ${coveredWatchlist}/${snapshot.watchlist.length} watchlist covered, ` +
     `${board.length} pre-token rows ranked (${radar.below_floor_size} below floor), ${radar.live_calibrated_count} live peers calibrated\n` +
-    `token-radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shotFiles.length} images), dossier.json (${dossierBytes.byteLength} bytes)\n`,
+    `token-radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shotFiles.length} images), dossier.json (${dossierBytes.byteLength} bytes, text ${dossierTextBytes}/${TEXT_SAFE_MAX_BYTES} B)\n`,
 );

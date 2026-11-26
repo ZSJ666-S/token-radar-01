@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/token-radar-01/ZSJ666-S/token-radar-01/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/ZSJ666-S/token-radar-01/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-Empirical Bayes pre-token protocol launch valuation engine and actionable airdrop farm planner (`eb-radar-v2`). Reads a sealed DefiLlama protocol snapshot, calibrates two-level hierarchical `MCap / TVL` multiples directly from live-token peers in the snapshot (`Category -> Sector Archetype -> Global Median`), adjusts for sub-linear TVL scale elasticity (`α = 0.82`), 7-day capital momentum, tokenless operating maturity, and multi-chain breadth, and renders a zero-network interactive radar with protocol-specific 6-step farm plans.
+Empirical Bayes pre-token protocol launch valuation engine and actionable airdrop farm planner (`eb-radar-v2.1`). Reads a sealed DefiLlama protocol snapshot, calibrates two-level hierarchical `MCap / TVL` multiples via 15% symmetric trimmed log-means directly from clean non-wrapper live-token peers in the snapshot (`Category -> Sector Archetype -> Global Prior`), adjusts for sub-linear TVL scale elasticity (`α = 0.82`), winsorized 7-day capital momentum, tokenless operating maturity, and multi-chain breadth, and renders a zero-network interactive radar with deeply differentiated 6-step farm plans.
 
 ## Architecture
 
