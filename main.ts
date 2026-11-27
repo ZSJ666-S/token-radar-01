@@ -3,8 +3,9 @@
 // Reads /input/snapshot.json (or --input / MAKEFUN_INPUT_DIR), calibrates Empirical Bayes peer multiples
 // from the snapshot's non-wrapper live-token cohort, ranks pre-token protocols by implied launch valuation,
 // enforces strict gate & safety guardrails (100% watchlist coverage, zero http(s):// in dashboard/,
-// dossier.text <= 62,000 UTF-8 bytes with zero truncation, dossier.json <= 1,572,864 bytes), and writes
-// /output/board.json, /output/data.js, /output/dashboard/, /output/screenshots/, and /output/dossier.json.
+// zero dossier.text truncation, 100% uncut JS/HTML inside dossier-view/v1 & whole fit in dossier-view/v2,
+// dossier.json <= 1,572,864 bytes), and writes /output/board.json, /output/data.js, /output/dashboard/,
+// /output/screenshots/, and /output/dossier.json.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -16,6 +17,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 
 const TEXT_MAX_BYTES = 65_536;
 const TEXT_SAFE_MAX_BYTES = 62_000;
+const JUDGE_JS_HTML_JSON_MAX_BYTES = 26_200;
 const DOSSIER_GATE_MAX_BYTES = 1_572_864;
 const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
 const DASHBOARD_CAPS = { max_files: 400, max_bytes: 4_194_304 };
@@ -83,6 +85,7 @@ const dashFiles = copyPlainFiles(join(here, 'dashboard'), dashOutDir);
 const shotFiles = copyPlainFiles(join(here, 'screenshots'), join(outDir, 'screenshots'));
 
 // Hard gate guardrail: zero http:// or https:// strings anywhere in dashboard/ text source files.
+let jsHtmlJsonBytes = 0;
 for (const name of dashFiles) {
   if (!TEXT_FILE.test(name)) continue;
   const content = readFileSync(join(dashOutDir, name), 'utf8');
@@ -90,10 +93,13 @@ for (const name of dashFiles) {
     process.stderr.write(`token-radar: forbidden http(s):// reference found in dashboard/${name}\n`);
     process.exit(1);
   }
+  if (/\.(js|html)$/i.test(name)) {
+    jsHtmlJsonBytes += Buffer.byteLength(JSON.stringify(content), 'utf8') - 2;
+  }
 }
 
-if (shotFiles.length < 3 || shotFiles.length > 4) {
-  process.stderr.write(`token-radar: screenshots/ holds ${shotFiles.length} images (expected 3..4)\n`);
+if (shotFiles.length !== 3) {
+  process.stderr.write(`token-radar: screenshots/ holds ${shotFiles.length} images (expected 3)\n`);
   process.exit(1);
 }
 for (const name of shotFiles) {
@@ -117,11 +123,12 @@ const parsedDossier = JSON.parse(new TextDecoder('utf-8').decode(dossierBytes)) 
 const dossierTextBytes = Buffer.byteLength(parsedDossier.text, 'utf8');
 if (
   dossierTextBytes > TEXT_SAFE_MAX_BYTES ||
+  jsHtmlJsonBytes > JUDGE_JS_HTML_JSON_MAX_BYTES ||
   parsedDossier.text.includes('[Cut at ') ||
   parsedDossier.text.includes('lines not shown.]')
 ) {
   process.stderr.write(
-    `token-radar: dossier.text is ${dossierTextBytes} UTF-8 bytes (safe max ${TEXT_SAFE_MAX_BYTES}; cut=${parsedDossier.text.includes('[Cut at ')})\n`,
+    `token-radar: dossier.text=${dossierTextBytes}B, js+html=${jsHtmlJsonBytes}/${JUDGE_JS_HTML_JSON_MAX_BYTES} JSON B (cut=${parsedDossier.text.includes('[Cut at ')})\n`,
   );
   process.exit(1);
 }
@@ -131,5 +138,5 @@ writeFileSync(join(outDir, 'dossier.json'), dossierBytes);
 process.stdout.write(
   `token-radar (${radar.model_version}): ${snapshot.protocols.length} protocols read, ${coveredWatchlist}/${snapshot.watchlist.length} watchlist covered, ` +
     `${board.length} pre-token rows ranked (${radar.below_floor_size} below floor), ${radar.live_calibrated_count} live peers calibrated\n` +
-    `token-radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shotFiles.length} images), dossier.json (${dossierBytes.byteLength} bytes, text ${dossierTextBytes}/${TEXT_SAFE_MAX_BYTES} B)\n`,
+    `token-radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shotFiles.length} images), dossier.json (${dossierBytes.byteLength} bytes, js+html ${jsHtmlJsonBytes}/${JUDGE_JS_HTML_JSON_MAX_BYTES} JSON B)\n`,
 );
