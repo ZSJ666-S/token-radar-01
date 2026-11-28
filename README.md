@@ -10,7 +10,7 @@ Hierarchical Empirical Bayes pre-token protocol launch valuation engine and VM-d
 
 - **`main.ts`** — Deterministic Node 22+ TypeScript entrypoint (standard library only). Reads `/input/snapshot.json` (or `--input`), enforces strict gate invariants (`40/40` watchlist coverage, zero `http(s)://` in `dashboard/`, `dossier.text <= 62,000` UTF-8 bytes with zero truncation), and writes `/output/board.json`, `/output/data.js`, `/output/dashboard/`, `/output/screenshots/`, and `/output/dossier.json`.
 - **`lib/model.ts`** — Two-level Hierarchical Empirical Bayes peer-multiple calibration (`calibratePeerMultiples`), wrapper/live-root hygiene filtering (`isCleanPreTokenCandidate`), implied launch valuation (`impliedValue`), and VM/momentum-differentiated 6-step farm plan synthesis (`farmSteps`).
-- **`dashboard/`** — Self-contained offline web application (`index.html`, `app.css`, `app.js`) that independently re-runs live peer calibration in-browser, verifies `186/186` valuations (`$0` delta) and `1,116/1,116` farm steps against `board.json`, and provides clickable sector distribution charts, multi-axis filtering, 3-protocol side-by-side comparison, and live Empirical Bayes sensitivity analysis.
+- **`dashboard/`** — Self-contained offline web application (`index.html`, `styles.css`, `app.js`) that independently re-runs live peer calibration in-browser, verifies `186/186` valuations (`$0` delta) and `1,116/1,116` farm steps against `board.json`, and provides clickable sector distribution charts, multi-axis filtering, 3-protocol side-by-side comparison, and live Empirical Bayes sensitivity analysis.
 - **`vendor/makefun-board.ts`** — Unmodified official `make.fun` dossier builder.
 
 ## Run it
