@@ -3,10 +3,10 @@
 // Reads a sealed DefiLlama protocol snapshot, calibrates two-level Hierarchical Empirical Bayes MCap/TVL
 // multiples directly from all non-wrapper live-token peers using 15% symmetric trimmed log-means
 // (shrinking granular categories toward four economic business-model archetypes and the global live prior),
-// scores every qualifying pre-token protocol (100% of watchlist protocols as the floor, plus clean unindexed
-// & early below-floor pre-token protocols), emits full calibration provenance & clamp telemetry, and derives
-// VM-aware (EVM-L1, EVM-L2, Solana SVM, Bitcoin/BTC-Fi, Alt-VM), momentum-aware, mechanism-differentiated
-// 6-step farm plans with quantified principal ranges, gas budgets, TWAB windows, and risk circuit-breakers.
+// scores every qualifying pre-token protocol (100% of watchlist protocols as the mandatory floor, plus clean
+// standalone below-floor <$50M protocols with no token on record and no wrapped/staked/bridged or live-parent
+// token), emits full calibration provenance & winsorization telemetry, and derives VM-aware (EVM-L1, EVM-L2,
+// Solana SVM, Bitcoin/BTC-Fi, Alt-VM), momentum-aware, mechanism-differentiated 6-step farm plans.
 //
 // Zero protocol names are hardcoded: every valuation and farm step follows strictly from snapshot fields.
 
@@ -75,15 +75,10 @@ export const MODEL: ModelConstants = {
   chain_bonus_max_extra: 5,
 };
 
-export const MODEL_VERSION = 'eb-radar-v3';
-
-/** Maximum early/off-watchlist clean pre-token protocols to add alongside the mandatory watchlist. */
-export const MAX_EXTRA_ROWS = 220;
-
-/** Exports all calibrated non-wrapper live-token peers so the client independently verifies calibration. */
+export const MODEL_VERSION = 'eb-radar-v8';
+export const MAX_EARLY_ROWS = 200;
 export const LIVE_BENCH_ROWS = 128;
 
-/** Wrapper/custodial categories excluded from live MCap/TVL peer calibration and benchmark tables. */
 export const EXCLUDED_LIVE_CATEGORIES: ReadonlySet<string> = new Set([
   'CEX',
   'Bridge',
@@ -237,7 +232,6 @@ const DAY_MS = 86_400_000;
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
-/** Deterministic 32-bit FNV-1a digest so dashboard/app.js verifies 100% farm_steps parity against board.json. */
 export function fnv1aHex(str: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) {
@@ -255,7 +249,6 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
-/** 15% symmetric trimmed mean in log-residual space: robust to tail outliers and smooth on small peer cohorts. */
 export function trimmedMean(values: number[], trimFrac = 0.15): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -266,7 +259,6 @@ export function trimmedMean(values: number[], trimFrac = 0.15): number {
   return sum / slice.length;
 }
 
-/** Whole UTC days from `listedAt` to `asOf`, clamped at zero; null when absent or malformed. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
   const a = Date.parse(`${asOf}T00:00:00Z`);
@@ -275,11 +267,6 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/**
- * Maps any DefiLlama category string into one of four DeFi business-model archetypes based on
- * fee-velocity and balance-sheet pass-through structure. Curator/allocator checks precede word-bounded
- * `chain` matching so categories like `Onchain Capital Allocator` map to `curator`, never `venue`.
- */
 export function sectorArchetype(category: string | null): SectorKey {
   const c = (category ?? '').toLowerCase();
   if (
@@ -300,6 +287,7 @@ export function sectorArchetype(category: string | null): SectorKey {
     c.includes('dex') ||
     /\bchain\b/.test(c) ||
     c.includes('payment') ||
+    c.includes('card') ||
     c.includes('launchpad') ||
     c.includes('otc') ||
     c.includes('privacy')
@@ -315,15 +303,13 @@ export function sectorArchetype(category: string | null): SectorKey {
   ) {
     return 'yield';
   }
-  if (c.includes('bridge')) {
-    return 'curator';
-  }
+  if (c.includes('bridge')) return 'curator';
   return 'credit';
 }
 
-const VERSIONED_NAME = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-const EXCHANGE_PREFIX = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
-const WRAPPER_WORDS = /\b(wrapped|staked|staking|bridged)\b/i;
+const VERSIONED_NAME = /(?:\s|(?<=[a-z]))(?:V\d+(?:\.\d+)?|v\d+(?:\.\d+)?|\d+\.\d+)$/;
+const EXCHANGE_PREFIX = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini|Crypto\.com)\b/i;
+const WRAPPER_WORDS = /\b(wrapped|staked|staking|restaking|bridged|validator|lst|lrt)\b/i;
 const WRAPPER_CATEGORIES = new Set([
   'Bridge',
   'Canonical Bridge',
@@ -334,10 +320,12 @@ const WRAPPER_CATEGORIES = new Set([
   'Anchor BTC',
   'Decentralized BTC',
   'Stablecoin Wrapper',
+  'Staking Pool',
+  'Restaking',
   'CEX',
 ]);
 
-export function isPreToken(p: SnapshotProtocol): boolean {
+export function recordsNoToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
@@ -345,18 +333,30 @@ const GENERIC_ROOT_WORDS = new Set([
   'open', 'meta', 'omni', 'zero', 'hyper', 'super', 'liquid', 'prime', 'stable',
   'yield', 'alpha', 'delta', 'crypto', 'chain', 'protocol', 'defi', 'dex', 'swap',
   'lend', 'perp', 'vault', 'core', 'base', 'real', 'blue', 'gold', 'star', 'flux',
+  'project', 'set', 'one', 'ark', 'sun', 'sky', 'ton', 'sui', 'sei', 'ink', 'bob', 'tao', 'usd', 'btc', 'eth', 'sol',
 ]);
 
-export function isCleanPreTokenCandidate(p: SnapshotProtocol, liveRootTokens: ReadonlySet<string>): boolean {
-  if (!isPreToken(p)) return false;
+function rootTokenOf(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function isCleanBelowFloorCandidate(
+  p: SnapshotProtocol,
+  floorUsd: number,
+  liveRoots: ReadonlySet<string>,
+  excludedParentRoots: ReadonlySet<string>,
+): boolean {
+  if (!recordsNoToken(p) || p.tvl_usd >= floorUsd) return false;
   if (WRAPPER_CATEGORIES.has(p.category ?? '')) return false;
   if (VERSIONED_NAME.test(p.name)) return false;
   if (EXCHANGE_PREFIX.test(p.name)) return false;
   if (WRAPPER_WORDS.test(p.name)) return false;
-  const leadSlug = (p.slug.split('-')[0] ?? '').toLowerCase();
-  if (leadSlug.length >= 3 && !GENERIC_ROOT_WORDS.has(leadSlug) && liveRootTokens.has(leadSlug)) return false;
-  const leadName = (p.name.split(/\s+/)[0] ?? '').toLowerCase();
-  if (leadName.length >= 3 && !GENERIC_ROOT_WORDS.has(leadName) && liveRootTokens.has(leadName)) return false;
+  const s0 = rootTokenOf(p.slug.split('-')[0] ?? '');
+  const n0 = rootTokenOf(p.name.split(/[\s.-]+/)[0] ?? '');
+  if (s0.length >= 3 && !GENERIC_ROOT_WORDS.has(s0) && liveRoots.has(s0)) return false;
+  if (n0.length >= 3 && !GENERIC_ROOT_WORDS.has(n0) && liveRoots.has(n0)) return false;
+  if (s0.length >= 4 && !GENERIC_ROOT_WORDS.has(s0) && excludedParentRoots.has(s0)) return false;
+  if (n0.length >= 4 && !GENERIC_ROOT_WORDS.has(n0) && excludedParentRoots.has(n0)) return false;
   return true;
 }
 
@@ -398,14 +398,10 @@ export function structuralMultipliers(
   };
 }
 
-/**
- * Calibrates Empirical Bayes MCap/TVL multiples directly from the snapshot's non-bridge, non-CEX
- * live-token protocols using 15% symmetric trimmed log-means. Identical arithmetic runs in dashboard/app.js.
- */
 export function calibratePeerMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): { calibration: PeerCalibration; liveCount: number } {
   const livePeers = snapshot.protocols.filter(
     (p) =>
-      !isPreToken(p) &&
+      !recordsNoToken(p) &&
       p.mcap_usd !== null &&
       p.mcap_usd > 0 &&
       p.tvl_usd > 0 &&
@@ -499,10 +495,6 @@ export function peerMultipleInfo(
   };
 }
 
-export function peerMultipleFor(category: string | null, calibration: PeerCalibration): number {
-  return peerMultipleInfo(category, calibration).multiple;
-}
-
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
@@ -561,19 +553,168 @@ const ULTRA_GAS_CHAINS = new Set([
   'Base', 'Arbitrum', 'Optimism', 'Solana', 'Sui', 'Aptos', 'Monad', 'Sonic', 'Ink',
   'Unichain', 'Sei', 'Stellar', 'Algorand', 'Flare',
 ]);
-
 const MODERATE_GAS_CHAINS = new Set([
   'Polygon', 'Avalanche', 'Berachain', 'Linea', 'Scroll', 'Mantle', 'Blast',
-  'Plume Mainnet', 'Binance', 'Starknet', 'Hyperliquid L1',
+  'Plume Mainnet', 'Binance', 'Starknet', 'Hyperliquid L1', 'Near', 'Flow', 'Canton',
 ]);
-
 const SVM_CHAINS = new Set(['Solana', 'Eclipse', 'Fogo']);
-const BTC_CHAINS = new Set(['Bitcoin', 'Babylon Genesis', 'BSquared', 'Mezo', 'CORE', 'Bitlayer', 'Rootstock']);
+const BTC_CHAINS = new Set([
+  'Bitcoin', 'Babylon Genesis', 'BSquared', 'Mezo', 'CORE', 'Bitlayer', 'Rootstock',
+  'RSK', 'Stacks', 'Citrea', 'BOB', 'Goat', 'Hemi', 'Corn',
+]);
 const ALT_VM_CHAINS = new Set([
-  'Sui', 'Aptos', 'Stellar', 'Algorand', 'Tron', 'Bittensor', 'Ripple', 'Cardano', 'TON', 'Starknet', 'Aleo', 'Noble',
+  'Sui', 'Aptos', 'Stellar', 'Algorand', 'Tron', 'Bittensor', 'Ripple', 'Cardano', 'TON',
+  'Starknet', 'Aleo', 'Noble', 'Canton', 'Near', 'Flow', 'Filecoin', 'Provenance', 'Qubic',
+  'XION', 'ZIGChain', 'Nibiru', 'Hibachi', 'Mixin', 'Proton', 'Doge', 'Litecoin', 'Zcash',
 ]);
 
-/** Classifies a chain's execution VM so farm plans never emit EVM-only terminology on Solana, Bitcoin, or Alt-VMs. */
+const VM_HYGIENE_TABLE: Record<VmFamily, [string, string, string]> = {
+  svm: [
+    'SPL vault shares',
+    'audit SPL token delegates & revoke stale program authorities',
+    'simulate SPL claim in hardware wallet (reject account-drain ix)',
+  ],
+  btc: [
+    'BTC timelock receipt',
+    'verify Taproot/UTXO script params & bridge signer quorum',
+    'claim from segregated address keeping BTC timelock key cold',
+  ],
+  'alt-vm': [
+    'native vault receipt',
+    'audit contract permissions/trustlines & prune session keys',
+    'verify official claim module hash & sign read-only claim tx',
+  ],
+  'evm-l1': [
+    'ERC-4626 vault shares',
+    'cap ERC-20 approvals to exact deposit & revoke idle spenders',
+    'claim in <12 gwei UTC window; reject blind EIP-712 Permit2',
+  ],
+  'evm-l2': [
+    'ERC-4626/LP receipt',
+    'set exact ERC-20 allowance & revoke idle router spenders',
+    'verify claim contract on explorer; reject EIP-712 Permit2',
+  ],
+};
+
+const GAS_TIER_TABLE: Record<'svm' | 'btc' | GasTier, [string, string, string, string]> = {
+  svm: ['$0.01-$0.08 SOL', '$0.01-$0.04 SOL', '<$0.01 SOL', '$0.15-$0.65 SOL'],
+  btc: ['$2-$7 BTC/L2 (4-10 sat/vB)', '$0.80-$3.50 fee', '$0 off-chain', '$6-$18 BTC/L2'],
+  ultra: ['$0.04-$0.25 L2 gas', '$0.03-$0.15 gas', '$0.02-$0.08', '$0.40-$1.50'],
+  moderate: ['$0.20-$0.80 gas', '$0.12-$0.50 gas', '$0.08-$0.25', '$1.30-$4.20'],
+  l1: ['$4-$9 L1 (<12 gwei)', '$2.50-$5.50 L1', '$1-$2.50 L1', '$15-$36 L1'],
+};
+
+const PLAYBOOKS: [RegExp, string, string, string, string, string, string][] = [
+  [
+    /curator|allocator/,
+    'Risk: verify vault cap headroom & curator timelock delay.',
+    "Deposit {p} prime collateral into {n}'s curated vault on {x}. Risk: hold raw {t} in self-custody; skip wrappers.",
+    'Compound {n} yield or add {r} bi-weekly on {x} ({p} stake). Risk: pause adds if utilization >92%.',
+    'Hold {p} {n} {t} {g} for share-day TWAB snapshots. Risk: never transfer shares mid-epoch.',
+    'Audit {n} allocations & withdrawal queue {w}. Risk: exit on bad-debt pause or queue freeze.',
+    'Post-TGE, {c} on {x} and redeem {p} shares. Risk: verify queue liquidity before unwrap.',
+  ],
+  [
+    /lend|collateral|uncollateralized/,
+    'Risk: check isolated pool oracle source & borrow cap headroom.',
+    'Supply {p} prime collateral to {n} ({x}) and borrow <=30% LTV correlated asset. Risk: keep HF >=1.85.',
+    'Repay 15% {n} debt & re-draw {r} bi-weekly on {x} ({p} active). Risk: halt loop if utilization >85%.',
+    'Keep {p} supply + borrow on {n} open {g} for interest-weighted points. Risk: hold 20% margin buffer.',
+    'Monitor {n} HF & oracle deviation {w}. Risk: deleverage to HF >2.2 if collateral drops >15%.',
+    'Post-TGE, {c} on {x}, repay full debt, and withdraw {p}. Risk: clear residual interest dust.',
+  ],
+  [
+    /cdp|stable/,
+    'Risk: inspect liquidation threshold & stability-pool depth.',
+    'Lock {p} collateral in {n} ({x}) to mint native stable at >=220% CR & stake in stability pool. Risk: no loops.',
+    'Compound {n} stability yield & run one {r} mint/swap every 14d on {x} ({p} trove). Risk: top up if CR <195%.',
+    'Keep {n} minted stable + stability stake on {p} {g} across epochs. Risk: guard redemption rate.',
+    'Check {n} DEX peg depth & CR {w}. Risk: unwind debt if peg slips >2.0% or CR <180%.',
+    'Post-TGE, {c} on {x}, unstake stable, and repay debt to unlock {p}. Risk: cap slippage <=0.20%.',
+  ],
+  [
+    /perpetual|derivative|option/,
+    'Risk: isolate margin in a dedicated sub-account before funding.',
+    'Fund {p} USDC margin on {n} ({x}) & quote maker-limit BTC/ETH orders <=2x lev. Risk: delta-hedge vs spot.',
+    'Log 2-3 resting maker fills ({r} clips) twice weekly on {n} ({x}, {p} equity). Risk: hold >15 min.',
+    'Sustain {p} {n} margin equity + hedged OI {g}. Risk: cap overnight leverage <=1.5x.',
+    'Monitor {n} 8h funding & ADL indicator {w}. Risk: flatten hedge if annualized funding <-15% >48h.',
+    'At {n} TGE, close hedged OI via limits, {c} on {x}, and withdraw {p} USDC. Risk: avoid market orders.',
+  ],
+  [
+    /basis/,
+    'Risk: verify custodian attestation & unstaking cooldown days.',
+    "Mint/deposit {p} into {n}'s delta-neutral basis pool on {x} & stake {t}. Risk: cap lockup <=30d.",
+    'Verify {n} epoch points weekly & compound {r} yield bi-weekly on {x} ({p} base). Risk: skip decaying YT.',
+    'Retain {p} staked {n} basis receipt {g} for tier multipliers. Risk: start cooldown only post-snapshot.',
+    'Track {n} 7d funding & backing ratio {w}. Risk: rotate to liquid tranche if funding <0% >72h.',
+    'Post-TGE, finish {n} cooldown, {c} on {x}, and par-redeem {p}. Risk: skip instant-exit fees.',
+  ],
+  [
+    /dex|liquidity manager/,
+    'Risk: verify canonical pool contract & fee-tier volume share.',
+    "Provide {p} two-sided LP in {n}'s deepest correlated/major pair on {x} + 2 swaps. Risk: +/-10% or stable pair.",
+    'Collect LP fees every 14d & route {r} swap via {n} on {x} ({p} LP). Risk: cap slippage <=0.30%.',
+    'Keep {p} in-range {n} LP active {g} for fee-weighted duration. Risk: widen range instead of panic-exit.',
+    'Audit {n} pool TVL & pair peg {w}. Risk: pull LP if asset depegs >4% or TVL drops >40% in 48h.',
+    'Post-TGE, {c} on {x} and withdraw {p} LP in calm spreads. Risk: set min-amount-out guards.',
+  ],
+  [
+    /prediction/,
+    'Risk: read market resolution oracle rules & dispute window.',
+    'Deposit {p} USDC on {n} ({x}) & post two-sided limit quotes in 3-5 liquid markets. Risk: <=25% {p} per market.',
+    'Rotate {r} settled shares weekly into 2 new {n} markets on {x} ({p} active). Risk: pull quotes 24h pre-ruling.',
+    'Keep {p} resting {n} liquidity + positions {g} across monthly snapshots. Risk: diversify topics.',
+    'Check {n} oracle disputes & spreads {w}. Risk: cancel maker orders before unscheduled rulings.',
+    'Post-TGE, cancel quotes on {n}, redeem shares, {c} on {x}, and withdraw {p}. Risk: verify domain.',
+  ],
+  [
+    /rwa/,
+    'Risk: confirm permissionless DEX pool vs KYC mint & read NAV report.',
+    "Mint or acquire {p} of {n}'s yield-bearing RWA asset on {x} ({v}). Risk: verify pool depth >=5x {p}.",
+    "Hold {p} {t} in self-custody or {n}'s approved pool on {x}, checking {r} yield bi-weekly. Risk: LTV <=50%.",
+    'Retain {p} {n} RWA balance {g} across monthly NAV & points snapshots. Risk: plan T+1..T+5 settlement.',
+    'Audit {n} custodian attestations & DEX-to-NAV spread {w}. Risk: exit on DEX if NAV discount >1.5%.',
+    'Post-TGE, {c} on {x} and redeem {p} RWA at par NAV (or <=0.10% DEX spread). Risk: check cutoffs.',
+  ],
+  [
+    /restak|staking/,
+    'Risk: review validator slashing history (<10% fee) & unbonding queue.',
+    'Delegate/restake {p} native asset via {n} ({x}) across 1-2 verified operators. Risk: skip unvetted sets.',
+    'Compound {r} {n} rewards & verify multiplier bi-weekly on {x} ({p} staked). Risk: <=35% per operator.',
+    'Keep {p} staked {n} position {g} so stake-days compound linearly. Risk: budget 7-14d unbonding.',
+    'Monitor {n} operator uptime (>99%) & receipt peg {w}. Risk: queue exit if peg discount >2.0%.',
+    'Post-TGE, {c} on {x} and unwind {p} via native unbonding queue. Risk: verify claim address.',
+  ],
+  [
+    /insurance|incentive|cedefi/,
+    'Risk: verify reserve solvency terms & epoch cooldown length.',
+    "Commit {p} eligible collateral into {n}'s senior tranche or epoch vault on {x} ({v}). Risk: lockup <=30d.",
+    'Claim or roll {r} epoch yield bi-weekly on {n} ({x}, {p} active). Risk: skip junior first-loss tranches.',
+    'Maintain {p} {n} {t} {g} across consecutive epoch checkpoints. Risk: start cooldown post-snapshot.',
+    'Review {n} reserve coverage & payout ratio {w}. Risk: exit tranche if coverage drops <115%.',
+    'Post-TGE, finish {n} cooldown, {c} on {x}, and withdraw {p}. Risk: verify par settlement.',
+  ],
+  [
+    /\bchain\b|payment|card/,
+    "Risk: bridge strictly via {i}'s canonical bridge; skip unverified 3rd-party bridges.",
+    'Bridge {p} canonical USDC/native onto {i} & deploy across >=2 native {n} modules. Risk: keep $12 gas reserve.',
+    'Log 2 organic txs weekly ({r} swap, payment, or lend) on {i} ({n}) beside {p} TVL. Risk: space txs.',
+    'Retain {p} bridged liquidity on {n} ({i}) {g} spanning >=2 months. Risk: avoid round-trip exits.',
+    'Cap {n} ({i}) allocation on {p} <10% of liquid portfolio; {e}. Risk: check escape-hatch weekly.',
+    'At {n} TGE, {c} on {i} keeping $10 gas buffer, unwind positions, & canonical-bridge {p} out. Risk: check URL.',
+  ],
+];
+
+const DEFAULT_PLAYBOOK: [string, string, string, string, string, string] = [
+  'Risk: verify protocol audit report & zero-penalty withdrawal rules.',
+  "Deposit {p} USDC/native into {n}'s core vault on {x} & hold {t} directly. Risk: skip illiquid wrappers.",
+  'Compound {n} rewards or add {r} every 14d on {x} keeping {p} active. Risk: cap slippage <=0.25%.',
+  'Hold {p} {n} {t} {g} to clear anti-mercenary TWAB filters. Risk: keep single wallet mid-season.',
+  'Review {n} timelocks & pool TVL retention {w}. Risk: exit if pool TVL drops >35% in 7d.',
+  'Post-TGE, {c} on {x} and withdraw {p} principal cleanly. Risk: pay zero upfront claim fees.',
+];
+
 export function vmFamilyOf(chain: string): { family: VmFamily; label: string } {
   if (SVM_CHAINS.has(chain)) return { family: 'svm', label: `${chain} SVM` };
   if (BTC_CHAINS.has(chain)) return { family: 'btc', label: `${chain} BTC-Fi` };
@@ -588,114 +729,37 @@ export function executionChainOf(chains: string[]): {
   lowGas: boolean;
   gasTier: GasTier;
 } {
-  if (chains.length === 0) {
-    return { primary: 'Ethereum', execChain: 'Ethereum', lowGas: false, gasTier: 'l1' };
-  }
+  if (chains.length === 0) return { primary: 'Ethereum', execChain: 'Ethereum', lowGas: false, gasTier: 'l1' };
   const primary = chains[0]!;
   const ultra = chains.find((c) => ULTRA_GAS_CHAINS.has(c));
-  if (ultra !== undefined) {
-    return { primary, execChain: ultra, lowGas: true, gasTier: 'ultra' };
-  }
+  if (ultra !== undefined) return { primary, execChain: ultra, lowGas: true, gasTier: 'ultra' };
   const mod = chains.find((c) => MODERATE_GAS_CHAINS.has(c));
-  if (mod !== undefined) {
-    return { primary, execChain: mod, lowGas: true, gasTier: 'moderate' };
-  }
+  if (mod !== undefined) return { primary, execChain: mod, lowGas: true, gasTier: 'moderate' };
   const isHeavyL1 = primary === 'Ethereum' || primary === 'Bitcoin';
-  return {
-    primary,
-    execChain: primary,
-    lowGas: !isHeavyL1,
-    gasTier: isHeavyL1 ? 'l1' : 'moderate',
-  };
+  return { primary, execChain: primary, lowGas: !isHeavyL1, gasTier: isHeavyL1 ? 'l1' : 'moderate' };
 }
 
 export function capitalPlanFor(tvlUsd: number): {
-  capital: number;
   principalRange: string;
   rebalanceAmount: string;
   crowdLabel: string;
   minHoldDaysBonus: number;
 } {
   if (tvlUsd >= 1_500_000_000) {
-    return {
-      capital: 1500,
-      principalRange: '$1,000-$2,500',
-      rebalanceAmount: '$150-$250',
-      crowdLabel: 'mega-TVL ($1.5B+ whale-diluted)',
-      minHoldDaysBonus: 0,
-    };
+    return { principalRange: '$1,000-$2,500', rebalanceAmount: '$150-$250', crowdLabel: 'mega-TVL ($1.5B+)', minHoldDaysBonus: 0 };
   }
   if (tvlUsd >= 350_000_000) {
-    return {
-      capital: 800,
-      principalRange: '$600-$1,200',
-      rebalanceAmount: '$75-$150',
-      crowdLabel: 'large-TVL ($350M-$1.5B)',
-      minHoldDaysBonus: 0,
-    };
+    return { principalRange: '$600-$1,200', rebalanceAmount: '$75-$150', crowdLabel: 'large-TVL ($350M-$1.5B)', minHoldDaysBonus: 0 };
   }
   if (tvlUsd >= 75_000_000) {
-    return {
-      capital: 400,
-      principalRange: '$300-$600',
-      rebalanceAmount: '$40-$80',
-      crowdLabel: 'mid-TVL ($75M-$350M sweet-spot)',
-      minHoldDaysBonus: 15,
-    };
+    return { principalRange: '$300-$600', rebalanceAmount: '$40-$80', crowdLabel: 'mid-TVL ($75M-$350M)', minHoldDaysBonus: 15 };
   }
-  return {
-    capital: 200,
-    principalRange: '$150-$300',
-    rebalanceAmount: '$25-$50',
-    crowdLabel: 'early sub-$75M high-share',
-    minHoldDaysBonus: 15,
-  };
+  return { principalRange: '$150-$300', rebalanceAmount: '$25-$50', crowdLabel: 'early sub-$75M', minHoldDaysBonus: 15 };
 }
 
 export function holdDaysFor(age: number | null, bonus: number): number {
   const base = age === null ? 45 : age < 180 ? 60 : age < 540 ? 45 : 30;
   return Math.min(75, base + bonus);
-}
-
-/** VM-specific wallet & approval hygiene clauses so Solana/BTC/Alt-VM protocols never carry EVM-only boilerplate. */
-export function vmHygieneClauses(vm: VmFamily): {
-  receiptNoun: string;
-  revokeClause: string;
-  claimClause: string;
-} {
-  if (vm === 'svm') {
-    return {
-      receiptNoun: 'SPL vault share account',
-      revokeClause: 'inspect SPL token delegates weekly and clear stale program authorities',
-      claimClause: 'simulate the SPL claim instruction in hardware wallet (reject blind account-drain instructions)',
-    };
-  }
-  if (vm === 'btc') {
-    return {
-      receiptNoun: 'BTC staking/vault timelock receipt',
-      revokeClause: 'verify Taproot/UTXO timelock script parameters and bridge signer quorum weekly',
-      claimClause: 'execute claim from segregated reward address while keeping BTC timelock key air-gapped',
-    };
-  }
-  if (vm === 'alt-vm') {
-    return {
-      receiptNoun: 'native vault position receipt',
-      revokeClause: 'audit active contract permissions/trustlines weekly and prune unused session keys',
-      claimClause: 'verify official claim module hash from docs and sign read-verified claim tx only',
-    };
-  }
-  if (vm === 'evm-l1') {
-    return {
-      receiptNoun: 'ERC-4626 vault shares',
-      revokeClause: 'set exact-amount ERC-20 approvals (never infinite uint256) and revoke idle spenders off-peak',
-      claimClause: 'claim during <12 gwei UTC window via verified contract; reject blind EIP-712 Permit2 signatures',
-    };
-  }
-  return {
-    receiptNoun: 'ERC-4626/LP receipt tokens',
-    revokeClause: 'cap ERC-20 allowances to exact deposit size and revoke idle router spenders weekly',
-    claimClause: 'verify claim contract on explorer and reject any EIP-712 Permit2 or setApprovalForAll prompt',
-  };
 }
 
 export function farmPlanMeta(
@@ -706,63 +770,17 @@ export function farmPlanMeta(
   const vm = vmFamilyOf(ch.execChain);
   const cap = capitalPlanFor(p.tvl_usd);
   const holdDays = holdDaysFor(age, cap.minHoldDaysBonus);
-
-  const setupGas =
-    vm.family === 'svm'
-      ? '$0.01-$0.08 SOL priority'
-      : vm.family === 'btc'
-        ? '$2-$7 BTC/L2 fee (4-10 sat/vB)'
-        : ch.gasTier === 'ultra'
-          ? '$0.04-$0.25 L2 blob gas'
-          : ch.gasTier === 'moderate'
-            ? '$0.20-$0.80 gas'
-            : '$4-$9 L1 (<12 gwei)';
-  const txGas =
-    vm.family === 'svm'
-      ? '$0.01-$0.04 SOL'
-      : vm.family === 'btc'
-        ? '$0.80-$3.50 fee'
-        : ch.gasTier === 'ultra'
-          ? '$0.03-$0.15 gas'
-          : ch.gasTier === 'moderate'
-            ? '$0.12-$0.50 gas'
-            : '$2.50-$5.50 L1';
-  const revokeGas =
-    vm.family === 'svm'
-      ? '<$0.01 SOL'
-      : vm.family === 'btc'
-        ? '$0 off-chain check'
-        : ch.gasTier === 'ultra'
-          ? '$0.02-$0.08'
-          : ch.gasTier === 'moderate'
-            ? '$0.08-$0.25'
-            : '$1-$2.50 L1';
-  const gasBudget =
-    vm.family === 'svm'
-      ? '$0.15-$0.65 SOL'
-      : vm.family === 'btc'
-        ? '$6-$18 BTC/L2'
-        : ch.gasTier === 'ultra'
-          ? '$0.40-$1.50'
-          : ch.gasTier === 'moderate'
-            ? '$1.30-$4.20'
-            : '$15-$36 L1';
+  const gasKey = vm.family === 'svm' || vm.family === 'btc' ? vm.family : ch.gasTier;
+  const [setupGas, txGas, revokeGas, gasBudget] = GAS_TIER_TABLE[gasKey];
 
   const runwayLabel =
-    age === null
-      ? 'unlisted-date cohort'
-      : age < 180
-        ? `early ${age}d Season-1`
-        : age < 540
-          ? `mid-runway ${age}d multi-epoch`
-          : `mature ${age}d late-stage`;
-
+    age === null ? 'unlisted cohort' : age < 180 ? `early ${age}d S1` : age < 540 ? `mid ${age}d` : `mature ${age}d`;
   const g7 = finite(p.change_7d, 0);
   const postureNote =
     g7 <= -8
-      ? `scale in 50%/50% across 7d (${g7.toFixed(1)}% outflow regime)`
+      ? `scale in 50/50 over 7d (${g7.toFixed(1)}% outflow)`
       : g7 >= 10
-        ? `enter single clip early; check deposit cap (${g7 > 0 ? '+' : ''}${Math.min(999, g7).toFixed(0)}% 7d surge)`
+        ? `enter early; check cap (+${Math.min(999, g7).toFixed(0)}% 7d surge)`
         : 'deploy full clip in calm liquidity';
 
   return {
@@ -791,149 +809,51 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
-/**
- * Generates six VM-aware, momentum-aware, and mechanism-differentiated farm steps.
- * Identical logic runs in dashboard/app.js so every step is 100% co-generated.
- */
 export function farmSteps(
   p: Pick<SnapshotProtocol, 'name' | 'category' | 'chains' | 'tvl_usd' | 'change_7d'>,
   age: number | null,
 ): FarmStep[] {
   const m = farmPlanMeta(p, age);
-  const vmh = vmHygieneClauses(m.vm_family);
+  const [rcpt, rev, clm] = VM_HYGIENE_TABLE[m.vm_family];
   const pr = m.principal_range;
-  const rb = m.rebalance_amount;
-  const ex = m.exec_chain;
-  const pri = m.primary_chain;
   const hd = m.hold_days;
-  const rw = m.runway_label;
   const c = (p.category ?? '').toLowerCase();
-  const name = p.name;
-  const wk = `weekly on ${pr}; ${vmh.revokeClause}`;
+  const vars: Record<string, string> = {
+    p: pr,
+    r: m.rebalance_amount,
+    n: p.name,
+    x: m.exec_chain,
+    i: m.primary_chain,
+    v: m.vm_label,
+    t: rcpt,
+    e: rev,
+    c: clm,
+    g: `>=${hd}d (${m.runway_label})`,
+    w: `weekly on ${pr}; ${rev}`,
+  };
+  const fill = (tpl: string): string => tpl.replace(/\{([a-z])\}/g, (_, k: string) => vars[k] ?? '');
+  const found = PLAYBOOKS.find(([re]) => re.test(c));
+  const pb: readonly string[] = found ? found.slice(1) as string[] : DEFAULT_PLAYBOOK;
 
   const routeBase =
-    pri !== ex
-      ? `Stage ${pr} in a clean wallet on ${ex} (${m.vm_label}, routed via ${pri} for ${name}'s ${m.crowd_label}); ${m.posture_note}`
-      : `Stage ${pr} + gas in a dedicated wallet on ${ex} (${m.vm_label}) for ${name} (${m.crowd_label}); ${m.posture_note}`;
+    m.primary_chain !== m.exec_chain
+      ? `Stage ${pr} in a clean wallet on ${m.exec_chain} (${m.vm_label}, via ${m.primary_chain} for ${p.name}'s ${m.crowd_label}); ${m.posture_note}`
+      : `Stage ${pr} + gas in a fresh wallet on ${m.exec_chain} (${m.vm_label}) for ${p.name} (${m.crowd_label}); ${m.posture_note}`;
 
-  let preRisk: string;
-  let core: string;
-  let cadence: string;
-  let twab: string;
-  let risk: string;
-  let tge: string;
-
-  if (c.includes('curator') || c.includes('allocator')) {
-    preRisk = 'Risk: verify vault cap headroom and curator timelock delay first.';
-    core = `Deposit ${pr} blue-chip collateral into ${name}'s flagship curated vault on ${ex}. Risk: hold raw ${vmh.receiptNoun} in self-custody; skip unindexed wrappers.`;
-    cadence = `Compound ${name} yield or add ${rb} bi-weekly on ${ex} (${pr} stake). Risk: pause additions if underlying utilization >92%.`;
-    twab = `Hold ${pr} ${name} ${vmh.receiptNoun} >=${hd}d (${rw}) for share-day TWAB snapshots. Risk: never move shares mid-epoch.`;
-    risk = `Audit ${name} allocations & timelock queue ${wk}. Risk: exit on bad-debt pause or withdrawal queue freeze.`;
-    tge = `Post-TGE snapshot, ${vmh.claimClause} on ${ex} and redeem ${pr} shares. Risk: verify queue liquidity before unwrap.`;
-  } else if (c.includes('lend') || c.includes('collateral') || c.includes('uncollateralized')) {
-    preRisk = 'Risk: check isolated pool oracle source and borrow cap headroom first.';
-    core = `Supply ${pr} prime collateral to ${name} (${ex}) and borrow <=30% LTV correlated asset. Risk: keep health factor >=1.85.`;
-    cadence = `Repay 15% of ${name} debt and re-draw ${rb} bi-weekly on ${ex} (${pr} active). Risk: halt loop if utilization >85% kink.`;
-    twab = `Keep ${pr} supply + borrow on ${name} open >=${hd}d (${rw}) for interest-weighted points. Risk: hold 20% collateral buffer.`;
-    risk = `Monitor ${name} HF & oracle deviation ${wk}. Risk: deleverage to HF >2.2 if collateral drops >15%.`;
-    tge = `Post-TGE snapshot, ${vmh.claimClause} on ${ex}, repay full debt, and withdraw ${pr}. Risk: clear residual interest dust.`;
-  } else if (c.includes('cdp') || c.includes('stable')) {
-    preRisk = 'Risk: inspect liquidation threshold and stability-pool depth first.';
-    core = `Lock ${pr} collateral in ${name} (${ex}) to mint native stable at >=220% CR and stake in stability pool. Risk: skip recursive loops.`;
-    cadence = `Compound ${name} stability yield and run one ${rb} mint/swap every 14d on ${ex} (${pr} trove). Risk: top up if CR <195%.`;
-    twab = `Keep ${name} minted stable + stability stake on ${pr} >=${hd}d (${rw}) across epochs. Risk: maintain safe redemption rate.`;
-    risk = `Check ${name} secondary peg depth & CR ${wk}. Risk: unwind debt if peg slips >2.0% or CR <180%.`;
-    tge = `Post-TGE snapshot, ${vmh.claimClause} on ${ex}, unstake stable, and repay debt to unlock ${pr}. Risk: cap payoff slippage <=0.20%.`;
-  } else if (c.includes('perpetual') || c.includes('derivative') || c.includes('option')) {
-    preRisk = 'Risk: isolate margin in a dedicated sub-account before funding.';
-    core = `Fund ${pr} USDC margin on ${name} (${ex}) and quote maker-limit BTC/ETH orders <=2x leverage. Risk: delta-hedge vs spot.`;
-    cadence = `Log 2-3 resting maker fills (${rb} clips) twice weekly on ${name} (${ex}, ${pr} equity). Risk: hold fills >15 min.`;
-    twab = `Sustain ${pr} ${name} margin equity + overnight hedged OI >=${hd}d (${rw}). Risk: cap overnight leverage <=1.5x.`;
-    risk = `Monitor ${name} 8h funding & ADL indicator twice ${wk}. Risk: flatten hedge if annualized funding <-15% >48h.`;
-    tge = `At ${name} TGE, close hedged OI via limits, ${vmh.claimClause} on ${ex}, and withdraw ${pr} USDC. Risk: avoid market slippage.`;
-  } else if (c.includes('basis')) {
-    preRisk = 'Risk: verify custodian attestation and unstaking cooldown days first.';
-    core = `Mint/deposit ${pr} into ${name}'s delta-neutral basis pool on ${ex} and stake ${vmh.receiptNoun}. Risk: cap lockup <=30d.`;
-    cadence = `Verify ${name} epoch points weekly and compound ${rb} yield bi-weekly on ${ex} (${pr} base). Risk: skip decaying YT.`;
-    twab = `Retain ${pr} staked ${name} basis receipt >=${hd}d (${rw}) for tier multipliers. Risk: start cooldown only post-snapshot.`;
-    risk = `Track ${name} 7d funding & backing ratio ${wk}. Risk: rotate to liquid tranche if funding <0% >72h.`;
-    tge = `Post-TGE snapshot, finish ${name} cooldown, ${vmh.claimClause} on ${ex}, and par-redeem ${pr}. Risk: skip instant-exit fees.`;
-  } else if (c.includes('dex') || c.includes('liquidity manager')) {
-    preRisk = 'Risk: verify canonical pool contract and fee-tier volume share first.';
-    core = `Provide ${pr} two-sided LP in ${name}'s deepest correlated/major pair on ${ex} + 2 swaps. Risk: use +/-10% range or stable pair.`;
-    cadence = `Collect LP fees every 10-14d and route ${rb} swap via ${name} on ${ex} (${pr} LP). Risk: cap slippage <=0.30% vs MEV.`;
-    twab = `Keep ${pr} in-range ${name} LP active >=${hd}d (${rw}) for fee-weighted duration. Risk: widen range rather than panic-exiting.`;
-    risk = `Audit ${name} pool TVL & pair peg ${wk}. Risk: pull LP if asset depegs >4% or TVL drops >40% in 48h.`;
-    tge = `Post-TGE snapshot, ${vmh.claimClause} on ${ex} and withdraw ${pr} LP in calm spreads. Risk: set min-amount-out guards.`;
-  } else if (c.includes('prediction')) {
-    preRisk = 'Risk: read market resolution oracle rules and dispute window first.';
-    core = `Deposit ${pr} USDC on ${name} (${ex}) and post two-sided limit quotes across 3-5 liquid markets (>14d). Risk: cap market <=25% of ${pr}.`;
-    cadence = `Rotate ${rb} settled shares weekly into 2 new ${name} markets on ${ex} (${pr} active). Risk: pull quotes 24h pre-ruling.`;
-    twab = `Keep ${pr} resting ${name} liquidity + positions >=${hd}d (${rw}) across monthly snapshots. Risk: diversify event topics.`;
-    risk = `Check ${name} oracle disputes & spreads ${wk}. Risk: cancel maker orders before unscheduled rulings.`;
-    tge = `Post-TGE snapshot, cancel quotes on ${name}, redeem shares, ${vmh.claimClause} on ${ex}, and withdraw ${pr}. Risk: check domain.`;
-  } else if (c.includes('rwa')) {
-    preRisk = 'Risk: confirm permissionless secondary pool vs KYC mint and read NAV report.';
-    core = `Mint or acquire ${pr} of ${name}'s yield-bearing RWA asset on ${ex} (${m.vm_label}). Risk: verify pool depth >=5x ${pr} first.`;
-    cadence = `Hold ${pr} ${vmh.receiptNoun} in self-custody or ${name}'s approved pool on ${ex}, checking ${rb} yield bi-weekly. Risk: cap LTV <=50%.`;
-    twab = `Retain ${pr} ${name} RWA balance >=${hd}d (${rw}) across monthly NAV & points snapshots. Risk: plan T+1..T+5 settlement.`;
-    risk = `Audit ${name} custodian attestations & DEX-to-NAV spread ${wk}. Risk: exit on DEX if NAV discount >1.5%.`;
-    tge = `Post-TGE snapshot, ${vmh.claimClause} on ${ex} and redeem ${pr} RWA at par NAV (or <=0.10% DEX spread). Risk: check cutoffs.`;
-  } else if (c.includes('restak') || c.includes('staking')) {
-    preRisk = 'Risk: review validator slashing history (<10% fee) and unbonding queue days.';
-    core = `Delegate/restake ${pr} native asset via ${name} (${ex}) across 1-2 verified operators. Risk: skip unvetted slashing sets.`;
-    cadence = `Compound ${rb} ${name} rewards and verify multiplier bi-weekly on ${ex} (${pr} staked). Risk: cap single operator <=35%.`;
-    twab = `Keep ${pr} staked ${name} position >=${hd}d (${rw}) so stake-days compound linearly. Risk: budget 7-14d unbonding queue.`;
-    risk = `Monitor ${name} operator uptime (>99%) & receipt peg ${wk}. Risk: queue withdrawal if peg discount >2.0%.`;
-    tge = `Post-TGE snapshot, ${vmh.claimClause} on ${ex} and unwind ${pr} via native unbonding queue. Risk: verify claim address.`;
-  } else if (c.includes('chain') || c.includes('payment')) {
-    preRisk = `Risk: bridge strictly via ${pri}'s canonical bridge; skip unverified 3rd-party bridges.`;
-    core = `Bridge ${pr} canonical USDC/native onto ${pri} and deploy across >=2 native ${name} dApps (LP + lend). Risk: keep $12 gas reserve.`;
-    cadence = `Log 2 organic txs weekly (${rb} swap, lend, or vote) on ${pri} (${name}) beside ${pr} TVL. Risk: space txs naturally.`;
-    twab = `Retain ${pr} bridged liquidity on ${name} (${pri}) >=${hd}d (${rw}) spanning >=2 months. Risk: avoid round-trip bridge exits.`;
-    risk = `Cap ${name} (${pri}) allocation on ${pr} <10% of liquid portfolio; ${vmh.revokeClause}. Risk: check escape-hatch liveness weekly.`;
-    tge = `At ${name} TGE, ${vmh.claimClause} on ${pri} keeping $10 gas buffer, unwind LPs, and canonical-bridge ${pr} out. Risk: skip phish links.`;
-  } else {
-    preRisk = 'Risk: verify protocol audit report and zero-penalty withdrawal rules first.';
-    core = `Deposit ${pr} USDC/native into ${name}'s core vault on ${ex} and hold ${vmh.receiptNoun} directly. Risk: skip illiquid wrappers.`;
-    cadence = `Compound ${name} rewards or add ${rb} every 14d on ${ex} keeping ${pr} active. Risk: cap slippage <=0.25%.`;
-    twab = `Hold ${pr} ${name} ${vmh.receiptNoun} >=${hd}d (${rw}) to clear anti-mercenary TWAB filters. Risk: keep one wallet mid-season.`;
-    risk = `Review ${name} timelocks & pool TVL retention ${wk}. Risk: exit if pool TVL drops >35% in 7d.`;
-    tge = `Post-TGE snapshot, ${vmh.claimClause} on ${ex} and withdraw ${pr} principal cleanly. Risk: pay zero upfront claim fees.`;
-  }
-
-  return [
-    {
-      text: `${routeBase}. ${preRisk}`,
-      cost: `${m.setup_gas} setup (${pr} staged)`,
-      time: `10-15 min once (day 1 of ${hd}d plan)`,
-    },
-    {
-      text: core,
-      cost: `${pr} principal + ${m.setup_gas}`,
-      time: `15 min setup (${hd}d min hold)`,
-    },
-    {
-      text: cadence,
-      cost: `${m.tx_gas} per tx (${pr} active)`,
-      time: `10 min bi-weekly across ${hd}d`,
-    },
-    {
-      text: twab,
-      cost: `${m.tx_gas} checkpoint (${pr} held)`,
-      time: `${hd}d continuous TWAB hold`,
-    },
-    {
-      text: risk,
-      cost: `${m.revoke_gas} hygiene (${pr} guarded)`,
-      time: `5 min weekly across ${hd}d`,
-    },
-    {
-      text: tge,
-      cost: `${m.setup_gas} claim/unwind (${pr})`,
-      time: `15 min post-${hd}d TGE unwind`,
-    },
+  const frames: [string, string][] = [
+    [`${m.setup_gas} setup (${pr} staged)`, `10-15 min once (day 1 of ${hd}d)`],
+    [`${pr} principal + ${m.setup_gas}`, `15 min setup (${hd}d min hold)`],
+    [`${m.tx_gas} per tx (${pr} active)`, `10 min bi-weekly across ${hd}d`],
+    [`${m.tx_gas} checkpoint (${pr} held)`, `${hd}d continuous TWAB hold`],
+    [`${m.revoke_gas} hygiene (${pr} guarded)`, `5 min weekly across ${hd}d`],
+    [`${m.setup_gas} claim/unwind (${pr})`, `15 min post-${hd}d TGE unwind`],
   ];
+
+  return frames.map(([cost, time], idx) => ({
+    text: idx === 0 ? `${routeBase}. ${fill(pb[0]!)}` : fill(pb[idx]!),
+    cost,
+    time,
+  }));
 }
 
 function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
@@ -943,14 +863,22 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 export function buildBoard(snapshot: Snapshot, calibration: PeerCalibration, model: ModelConstants = MODEL): BoardRow[] {
   const index = bySlug(snapshot.protocols);
   const watchlistSet = new Set(snapshot.watchlist);
-  const liveRootTokens = new Set<string>();
+  const liveRoots = new Set<string>();
+  const excludedParentRoots = new Set<string>();
+
   for (const p of snapshot.protocols) {
-    if (isPreToken(p)) continue;
-    const s0 = (p.slug.split('-')[0] ?? '').toLowerCase();
-    if (s0.length >= 3 && !GENERIC_ROOT_WORDS.has(s0)) liveRootTokens.add(s0);
-    const n0 = (p.name.split(/\s+/)[0] ?? '').toLowerCase();
-    if (n0.length >= 3 && !GENERIC_ROOT_WORDS.has(n0) && p.name.trim().split(/\s+/).length === 1) {
-      liveRootTokens.add(n0);
+    if (!recordsNoToken(p)) {
+      const s0 = rootTokenOf(p.slug.split('-')[0] ?? '');
+      const n0 = rootTokenOf(p.name.split(/[\s.-]+/)[0] ?? '');
+      const sym = rootTokenOf(p.symbol ?? '');
+      if (s0.length >= 3 && !GENERIC_ROOT_WORDS.has(s0)) liveRoots.add(s0);
+      if (n0.length >= 3 && !GENERIC_ROOT_WORDS.has(n0)) liveRoots.add(n0);
+      if (sym.length >= 3 && !GENERIC_ROOT_WORDS.has(sym)) liveRoots.add(sym);
+    } else if (p.tvl_usd >= snapshot.floor_usd && !watchlistSet.has(p.slug)) {
+      const s0 = rootTokenOf(p.slug.split('-')[0] ?? '');
+      const n0 = rootTokenOf(p.name.split(/[\s.-]+/)[0] ?? '');
+      if (s0.length >= 4 && !GENERIC_ROOT_WORDS.has(s0)) excludedParentRoots.add(s0);
+      if (n0.length >= 4 && !GENERIC_ROOT_WORDS.has(n0)) excludedParentRoots.add(n0);
     }
   }
 
@@ -961,9 +889,9 @@ export function buildBoard(snapshot: Snapshot, calibration: PeerCalibration, mod
   }
 
   const extras = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isCleanPreTokenCandidate(p, liveRootTokens))
+    .filter((p) => !chosen.has(p.slug) && isCleanBelowFloorCandidate(p, snapshot.floor_usd, liveRoots, excludedParentRoots))
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, MAX_EXTRA_ROWS);
+    .slice(0, MAX_EARLY_ROWS);
   for (const p of extras) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
@@ -974,7 +902,23 @@ export function buildBoard(snapshot: Snapshot, calibration: PeerCalibration, mod
 
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
 
-  return scored.map((s, i) => ({
+  const seenRoots = new Set<string>();
+  for (const s of scored) {
+    if (!watchlistSet.has(s.p.slug)) continue;
+    const r0 = rootTokenOf(s.p.slug.split('-')[0] ?? '');
+    if (r0.length >= 4 && !GENERIC_ROOT_WORDS.has(r0)) seenRoots.add(r0);
+  }
+  const deduped = scored.filter((s) => {
+    if (watchlistSet.has(s.p.slug)) return true;
+    const r0 = rootTokenOf(s.p.slug.split('-')[0] ?? '');
+    if (r0.length >= 4 && !GENERIC_ROOT_WORDS.has(r0)) {
+      if (seenRoots.has(r0)) return false;
+      seenRoots.add(r0);
+    }
+    return true;
+  });
+
+  return deduped.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -1016,7 +960,7 @@ export function buildBoard(snapshot: Snapshot, calibration: PeerCalibration, mod
 
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
-    .filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && !EXCLUDED_LIVE_CATEGORIES.has(p.category ?? ''))
+    .filter((p) => !recordsNoToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && !EXCLUDED_LIVE_CATEGORIES.has(p.category ?? ''))
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, LIVE_BENCH_ROWS)
     .map((p) => ({
@@ -1074,7 +1018,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const live = liveRows(snapshot);
   const early = board.filter((r) => !r.on_watchlist).length;
   const belowFloor = board.filter((r) => r.tvl_usd < snapshot.floor_usd).length;
-  const totalLiveProtocols = snapshot.protocols.filter((p) => !isPreToken(p) && p.category !== 'CEX').length;
+  const totalLiveProtocols = snapshot.protocols.filter((p) => !recordsNoToken(p)).length;
   const farmDigest = fnv1aHex(board.map((r) => `${r.slug}:${r.farm_steps.join('|')}`).join('\n'));
 
   const radar: RadarData = {
